@@ -2,6 +2,8 @@ import type { AnswerSource, AnswerValue, FieldStatus, FieldType, FormField, Form
 import { DECLINE } from '../shared/profile';
 import { findBankEntry, bankKeyFor } from './bank';
 import { CATALOG, matchCatalog, type CanonicalQuestion, type CatalogMatch, type RuleAnswer, type RuleCtx } from './catalog';
+import { US_STATES } from './greenhouse-fill';
+import { replaceWholeToken } from './normalize';
 import { isDecline, pickByMeaning, type OptionKind } from './options';
 
 export { eeoMeaning, type EeoKind } from './options';
@@ -19,12 +21,12 @@ export function normalizeLabel(label: string, company = ''): string {
   // Unchanged since ladder@1: it's the storage key of saved answers and question rows.
   let s = label.toLowerCase().replace(/[✱*]/g, ' ').replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
   const c = company.trim().toLowerCase();
-  if (c.length >= 2) s = s.split(c).join('{company}');
+  if (c.length >= 2) s = replaceWholeToken(s, c, '{company}');
   return s.replace(/\s+/g, ' ').replace(/[\s:?.!]+$/g, '').trim();
 }
 
 const SENSITIVE =
-  /authori[sz]ed to work|work authori[sz]ation|legally (?:eligible|authori[sz]ed|able|permitted)|right to work|eligib\w* (?:to|for) (?:work|employment)|employment eligibility|work permit|sponsor|visa|citizen|green card|permanent resident|asylee|refugee|\bcpt\b|\bopt\b|\bead\b|\bf-?1\b|\bj-?1\b|h-?1b|clearance|export control|itar\b|embargo|sanction|national of|u\.?s\.? person|gender|race|racial|ethnic|hispanic|latin|veteran|disab|transgender|\btrans\b|sexual orientation|lgbt|queer|pronoun|criminal|convict|felon|misdemeanor/;
+  /authori[sz]ed to work|work authori[sz]ation|legally (?:eligible|authori[sz]ed|able|permitted)|right to work|eligib\w* (?:to|for) (?:work|employment)|employment eligibility|work permit|sponsor|visa|citizen|green card|permanent resident|asylee|refugee|\bcpt\b|\bopt\b|\bead\b|\bf-?1\b|\bj-?1\b|h-?1b|clearance|export control|itar\b|embargo|sanction|national of|nationality|country of birth|birthplace|date of birth|social security|\bssn\b|passport|driver'?s license|u\.?s\.? person|gender|race|racial|ethnic|hispanic|latin|veteran|disab|transgender|\btrans\b|sexual orientation|lgbt|queer|pronoun|criminal|convict|felon|misdemeanor/;
 /**
  * Statements made on your behalf: certifications, signatures, consents (background checks, texts, marketing),
  * policies (privacy, AI use) and "I am at least 18" worded as a statement. The app never answers or ticks these.
@@ -125,9 +127,16 @@ export type FieldAnswer = { value: AnswerValue | null; source: AnswerSource; sta
 
 const OPTION_TYPES = new Set(['select', 'multiselect', 'radio', 'checkbox']);
 /** "If you selected other, please specify" — only shown by the page when needed. */
-const FOLLOW_UP = /^if (you )?(selected|chose|answered|picked) ['"]?(other|yes)|please specify$|^if (other|yes)\b/;
+const FOLLOW_UP = /^if (?:you )?(?:selected|chose|answered|picked|checked|said) ['"]?(?:other|yes|no)\b|^if (?:other|yes|no|applicable|so|referred)\b|please specify$/;
 
-export function fitToField(value: AnswerValue, f: FormField, candidates: string[] = [], kind?: OptionKind, meaningOf?: string): { value: AnswerValue | null; note?: string } {
+export function fitToField(
+  value: AnswerValue,
+  f: FormField,
+  candidates: string[] = [],
+  kind?: OptionKind,
+  meaningOf?: string,
+  extra: { schoolHints?: { city?: string; state?: string } } = {},
+): { value: AnswerValue | null; note?: string } {
   if (!OPTION_TYPES.has(f.type) || f.options.length === 0) return { value: Array.isArray(value) ? value.join(', ') : value };
   if (Array.isArray(value)) {
     const picked = value.map((v) => matchOption(v, f.options));
@@ -135,9 +144,9 @@ export function fitToField(value: AnswerValue, f: FormField, candidates: string[
     return { value: picked.map((p) => p!.label) };
   }
   const wrap = (m: FormOption) => ({ value: f.type === 'multiselect' ? [m.label] : m.label });
-  // By meaning first when the rule says what kind of answer it is (degree status, year ranges, GPA buckets, yes/no).
+  // By meaning first when the rule says what kind of answer it is (degree status, year ranges, GPA buckets, school/major, yes/no).
   if (kind) {
-    const m = pickByMeaning(kind, meaningOf ?? value, f.options);
+    const m = pickByMeaning(kind, meaningOf ?? value, f.options, { states: US_STATES, schoolHints: extra.schoolHints });
     if (m) return wrap(m);
   }
   for (const w of [value, ...candidates]) {
@@ -178,10 +187,11 @@ export function answerField(f: FormField, ctx: LadderCtx): FieldAnswer & { sensi
   // 1. The catalog's profile rule.
   let ruleNote = '';
   const rule = match?.entry ?? null;
+  const schoolHints = { city: ctx.profile.contact.city, state: ctx.profile.contact.state };
   if (rule && (!rule.types || rule.types.includes(f.type))) {
     const r: RuleAnswer = rule.answer(ctx, f, norm);
     if (r.value !== null) {
-      const fit = fitToField(r.value, f, r.candidates, r.kind, r.meaningOf);
+      const fit = fitToField(r.value, f, r.candidates, r.kind, r.meaningOf, { schoolHints });
       if (fit.value !== null) return done({ value: fit.value, source: 'profile', status: 'answered', note: `from ${r.note}` });
       ruleNote = fit.note ?? '';
     } else ruleNote = r.note;
@@ -190,7 +200,7 @@ export function answerField(f: FormField, ctx: LadderCtx): FieldAnswer & { sensi
   // 2. Your Application answers: one answer for every wording of this question.
   const bank = findBankEntry(ctx.profile, norm, match?.entry.id ?? null, sensitive);
   if (bank) {
-    const fit = fitToField(bank.entry.answer, f, [], 'yesno');
+    const fit = fitToField(bank.entry.answer, f, [], 'yesno', undefined, { schoolHints });
     if (fit.value !== null) {
       const how = bank.how === 'similar' ? ' (a close wording)' : '';
       return done({ value: fit.value, source: 'memory', status: 'answered', note: `from Application answers › ${bank.entry.question}${how}` });
@@ -200,18 +210,23 @@ export function answerField(f: FormField, ctx: LadderCtx): FieldAnswer & { sensi
 
   // 3. An answer you saved for this exact question (before Application answers existed).
   if (ctx.memory !== null) {
-    const fit = fitToField(ctx.memory, f);
+    const fit = fitToField(ctx.memory, f, [], undefined, undefined, { schoolHints });
     if (fit.value !== null) return done({ value: fit.value, source: 'memory', status: 'answered', note: 'your saved answer' });
     ruleNote = fit.note ? `saved answer: ${fit.note}` : ruleNote;
   }
 
-  // 4. An option the model chose from a short list of non-sensitive facts, when you asked it to. Marked for review.
-  if (ctx.context && !sensitive && OPTION_TYPES.has(f.type)) {
+  // 4. An answer the model gave from a short list of non-sensitive facts, when you asked it to. Marked for review.
+  //    Short text fields get the model's checked short answer (context.ts validShortText), also marked for review.
+  const textField = (f.type === 'text' || f.type === 'textarea') && f.options.length === 0;
+  if (ctx.context && !sensitive && (OPTION_TYPES.has(f.type) || textField)) {
     const c = ctx.context;
+    const fit = c.notAFit ? ' · this posting may not fit you' : '';
+    if (c.option && textField) {
+      return done({ value: c.option, source: 'agent', status: 'answered', aiChosen: true, note: `AI-chosen, review: ${c.reason}${fit}` });
+    }
     if (c.option) {
       const opt = f.options.find((o) => o.label === c.option);
       if (opt) {
-        const fit = c.notAFit ? ' · this posting may not fit you' : '';
         return done({ value: f.type === 'multiselect' ? [opt.label] : opt.label, source: 'agent', status: 'answered', aiChosen: true, note: `AI-chosen, review: ${c.reason}${fit}` });
       }
     } else {

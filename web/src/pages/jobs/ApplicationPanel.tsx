@@ -4,7 +4,7 @@ import { api, openBlob } from '../../api';
 import { Badge, Button, Input, Select } from '../../components/ui';
 import { useToast } from '../../components/toast';
 import { timeAgo } from '../../format';
-import { ACTIVE_RUN_STATES, SUBMITTED_RUN_STATES, type ApplicationPlanView, type ApplicationView, type PlannedField, type RunState, type RunView } from '../../../../src/shared/apply';
+import { ACTIVE_RUN_STATES, SUBMITTED_RUN_STATES, type ApplicationPlanView, type ApplicationView, type FinishResult, type PlannedField, type RunState, type RunView } from '../../../../src/shared/apply';
 import type { JobDetail } from '../../../../src/shared/job';
 import { EmailCodeNotice } from './EmailCodeNotice';
 
@@ -18,7 +18,7 @@ type SubmitMode = 'manual' | 'dashboard' | 'auto';
 const FILL_BADGE = { filled: 'green', failed: 'red', unverified: 'amber', skipped: 'gray' } as const;
 
 /** Before the app presses Submit: every answer it filled, sensitive ones and statements highlighted. */
-function SubmitConfirm({ run, onCancel, onConfirm, busy }: { run: RunView; onCancel: () => void; onConfirm: () => void; busy: boolean }) {
+export function SubmitConfirm({ run, onCancel, onConfirm, busy }: { run: RunView; onCancel: () => void; onConfirm: () => void; busy: boolean }) {
   const filled = run.fields.filter((f) => f.status === 'filled');
   return (
     <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/5 p-3" role="region" aria-label="Check before submitting">
@@ -137,6 +137,20 @@ const TAKEOVER_NOTE: Partial<Record<RunState, { color: string; text: string }>> 
   abandoned: { color: 'text-slate-400', text: 'The window was closed without submitting. Your answers are kept; open it again any time.' },
 };
 
+/** What Finish & submit says on a button's hover, per who presses Submit (Settings › Applying). */
+export const FINISH_TITLE: Record<SubmitMode, string> = {
+  manual: 'Open the form in a Chrome window (the waiting one, or a fresh fill with your current answers), then click Submit there yourself',
+  dashboard: 'Approve every answer, then the app presses Submit once; or, if fields still need you, finish them in a Chrome window and submit there',
+  auto: 'Approve every answer, then the app presses Submit once; or, if fields still need you, finish them in a Chrome window and submit there',
+};
+
+/** The toast after Finish & submit opened a window, with what the AI answers step did. */
+export function finishMessage(r: FinishResult): string {
+  const base = r.started ? 'Opening a Chrome window: finish the outlined fields and click Submit there.' : 'This job already has an open or active run; see Now applying.';
+  const ai = r.ai && r.ai.asked > 0 ? ` AI answered ${r.ai.chosen} of ${r.ai.asked} question(s), each marked “AI-chosen, review”.` : '';
+  return `${base}${ai}${r.aiNote ? ` ${r.aiNote}.` : ''}`;
+}
+
 /** A2: fill the form in a background browser. Never submits; you review the result here. */
 function RunSection({ job, plan }: { job: JobDetail; plan: ApplicationPlanView }) {
   const toast = useToast();
@@ -161,14 +175,24 @@ function RunSection({ job, plan }: { job: JobDetail; plan: ApplicationPlanView }
     mutationFn: () => api<{ run: RunView | null }>(`/jobs/${job.id}/application/run/cancel`, { body: {} }),
     onSuccess: (r) => qc.setQueryData(key, r),
   });
-  const takeover = useMutation({
-    mutationFn: () => api<{ run: RunView; started: boolean }>(`/jobs/${job.id}/application/takeover`, { body: {} }),
-    onSuccess: (r) => qc.setQueryData(key, { run: r.run }),
+  // Finish & submit: the confirm step when the app may press Submit on the waiting form, else a window you finish in.
+  const finish = useMutation({
+    mutationFn: () => api<FinishResult>(`/jobs/${job.id}/application/finish`, { body: {} }),
+    onSuccess: (r) => {
+      qc.setQueryData(key, { run: r.run });
+      void qc.invalidateQueries({ queryKey: ['application', job.id] });
+      if (r.action === 'confirm') setConfirming(true);
+      else toast(finishMessage(r), 'info');
+    },
     onError: (e) => toast((e as Error).message, 'error'),
   });
   const closeWindow = useMutation({
     mutationFn: () => api<{ run: RunView | null }>(`/jobs/${job.id}/application/takeover/end`, { body: {} }),
     onSuccess: (r) => qc.setQueryData(key, r),
+  });
+  const showWindow = useMutation({
+    mutationFn: () => api<{ ok: boolean }>(`/jobs/${job.id}/application/takeover/show`, { body: {} }),
+    onError: (e) => toast((e as Error).message, 'error'),
   });
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: () => api<{ settings: { submitMode: SubmitMode } }>('/settings') });
   const submitMode: SubmitMode = settingsQ.data?.settings.submitMode ?? 'manual';
@@ -215,6 +239,9 @@ function RunSection({ job, plan }: { job: JobDetail; plan: ApplicationPlanView }
                 Refill
               </Button>
             )}
+            <Button size="sm" variant="primary" loading={showWindow.isPending} onClick={() => showWindow.mutate()} title="Bring the form's Chrome window in front">
+              Show window
+            </Button>
             <Button size="sm" variant="ghost" loading={closeWindow.isPending} onClick={() => closeWindow.mutate()}>Close window</Button>
           </>
         ) : run?.state === 'submitting' ? (
@@ -223,20 +250,15 @@ function RunSection({ job, plan }: { job: JobDetail; plan: ApplicationPlanView }
           <Button size="sm" variant="ghost" loading={cancel.isPending} onClick={() => cancel.mutate()}>Cancel</Button>
         ) : (
           <>
+            <Button size="sm" variant="primary" loading={finish.isPending} disabled={!canTakeOver || confirming} onClick={() => finish.mutate()} title={FINISH_TITLE[submitMode]}>
+              Finish &amp; submit
+            </Button>
             <Button size="sm" variant="ghost" loading={start.isPending} disabled={!canStart} onClick={() => start.mutate()} title="Fill in a hidden browser and stop; nothing for you to do in a window">
-              {run?.mode === 'background' ? 'Fill again in background' : 'Fill in background'}
+              {run ? 'Refill in background' : 'Fill in background'}
             </Button>
             {waiting && (
               <Button size="sm" variant="ghost" loading={closeWindow.isPending} onClick={() => closeWindow.mutate()} title="Close the hidden window with the filled form">
                 Discard
-              </Button>
-            )}
-            <Button size="sm" variant={run?.submitReady && submitMode !== 'manual' ? 'ghost' : 'primary'} loading={takeover.isPending} disabled={!canTakeOver} onClick={() => takeover.mutate()} title={waiting ? 'Bring the filled form onto your screen and finish it' : 'Open Chrome, fill the form while you watch, then you finish and submit'}>
-              {waiting ? 'Take over' : 'Fill in a window'}
-            </Button>
-            {run?.submitReady && submitMode !== 'manual' && (
-              <Button size="sm" variant="primary" disabled={confirming} onClick={() => setConfirming(true)} title="Check every answer, then the app presses this form's Submit button once">
-                Submit…
               </Button>
             )}
           </>
@@ -264,11 +286,11 @@ function RunSection({ job, plan }: { job: JobDetail; plan: ApplicationPlanView }
         </label>
       )}
       <p className="mt-2 text-xs text-slate-500">
-        <strong className="text-slate-400">Fill in a window</strong> opens Chrome, fills the form while you watch, outlines anything left for you, and hands over: you finish and click Submit. <strong className="text-slate-400">Fill in background</strong> fills in a hidden browser and stops.{' '}
+        <strong className="text-slate-400">Finish &amp; submit</strong> opens the form in a Chrome window (the waiting one, or a fresh fill with your current answers), outlines anything left for you, and hands over. <strong className="text-slate-400">Refill in background</strong> fills in a hidden browser and stops.{' '}
         {submitMode === 'manual'
           ? 'The app never clicks Submit itself (Settings › Applying).'
           : submitMode === 'dashboard'
-            ? 'When a form is fully filled, Submit… lets you approve every answer before the app presses Submit once.'
+            ? 'When the filled form is waiting and complete, Finish & submit lets you approve every answer before the app presses Submit once.'
             : 'Automatic mode is on: a fully verified Greenhouse or Lever form is submitted by itself (daily cap, one per company); anything uncertain stops for you.'}{' '}
         Your default resume uploads to the company's site when it's attached, under its original file name.
       </p>
@@ -335,7 +357,14 @@ export function ApplicationPanel({ job }: { job: JobDetail }) {
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: () => api<{ settings: { contextualAnswers?: boolean } }>('/settings') });
   const suggestable =
     v?.state === 'planned'
-      ? v.fields.filter((f) => !f.sensitive && !f.attestation && f.options.length > 0 && f.status === 'needs_input' && (!f.canonicalId || ['location', 'city', 'state', 'country'].includes(f.canonicalId))).length
+      ? v.fields.filter(
+          (f) =>
+            !f.sensitive &&
+            !f.attestation &&
+            f.status === 'needs_input' &&
+            (f.options.length > 0 || f.type === 'text' || f.type === 'textarea') &&
+            (!f.canonicalId || ['location', 'city', 'state', 'country', 'relocate', 'onsite', 'commute', 'desired_compensation', 'heard_about'].includes(f.canonicalId)),
+        ).length
       : 0;
   const suggest = useMutation({
     mutationFn: () => api<{ asked: number; chosen: number; notApplicable: number; rejected: number }>(`/jobs/${job.id}/application/suggest`, { body: {} }),
@@ -377,7 +406,7 @@ export function ApplicationPanel({ job }: { job: JobDetail }) {
           {settingsQ.data?.settings.contextualAnswers && suggestable > 0 && (
             <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <Button size="sm" loading={suggest.isPending} onClick={() => suggest.mutate()}>Suggest with AI ({suggestable})</Button>
-              <span>One model call, from your location, relocation, date and term facts only. You review each pick.</span>
+              <span>One model call, from a short list of non-sensitive facts only (never essays or cover letters). You review each answer.</span>
             </div>
           )}
           <ul className="divide-y divide-slate-800 rounded-md border border-slate-800">

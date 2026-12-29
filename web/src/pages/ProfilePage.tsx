@@ -23,6 +23,7 @@ import {
   type StoredProfile,
 } from './profile/sections';
 import { ApplicationAnswersSection, CoverageCard } from './profile/answers';
+import { TranscriptCard } from './profile/transcripts';
 
 const SECTION_LABELS: Record<ProfileSection, string> = {
   identity: 'Identity',
@@ -214,7 +215,7 @@ export function ProfilePage() {
         <div className="profile-layout">
           <nav className="profile-nav" aria-label="Profile sections">
             <button onClick={() => document.getElementById('profile-resumes')?.scrollIntoView({ block: 'start' })}>Resumes <Icon name="file" size={13} /></button>
-            {PROFILE_SECTION_NAMES.map(section => <button key={section} onClick={() => document.getElementById(`profile-${section}`)?.scrollIntoView({ block: 'start' })}>{SECTION_LABELS[section]}{!isSectionEmpty(p.data[section]) && <span className="section-complete" aria-label="Has saved information"><Icon name="check" size={12} /></span>}</button>)}
+            {PROFILE_SECTION_NAMES.map(section => <button key={section} onClick={() => document.getElementById(`profile-${section}`)?.scrollIntoView({ block: 'start' })}>{SECTION_LABELS[section]}{!isSectionEmpty(p.data[section]) && <span className="section-complete" aria-label="Has saved information"><Icon name="check" size={14} /></span>}</button>)}
           </nav>
           <div className="profile-sections">
             <div id="profile-resumes"><ResumesCard /></div>
@@ -222,15 +223,15 @@ export function ProfilePage() {
             <div id="profile-identity"><IdentitySection p={p.data} /></div>
             <div id="profile-contact"><ContactSection p={p.data} /></div>
             <div id="profile-links"><LinksSection p={p.data} /></div>
-            <div id="profile-education"><EducationSection p={p.data} /></div>
+            <div id="profile-education" className="space-y-6"><EducationSection p={p.data} /><TranscriptCard /></div>
             <div id="profile-experience"><ExperienceSection p={p.data} /></div>
             <div id="profile-projects"><ProjectsSection p={p.data} /></div>
             <div id="profile-skills"><SkillsSection p={p.data} /></div>
             <div id="profile-preferences"><PreferencesSection p={p.data} /></div>
             <div id="profile-workAuth"><WorkAuthSection p={p.data} /></div>
             <div id="profile-standardAnswers"><StandardAnswersSection p={p.data} /></div>
-            <div id="profile-answerBank"><ApplicationAnswersSection p={p.data} /></div>
             <div id="profile-writingSamples"><WritingSamplesSection p={p.data} /></div>
+            <div id="profile-answerBank"><ApplicationAnswersSection p={p.data} /></div>
           </div>
         </div>
         <p className="pt-6 pb-4 text-center text-xs text-slate-400">Profile version {p.version}</p>

@@ -197,6 +197,8 @@ export type RunSummary = RunView & { company: string; title: string; url: string
 /** GET /api/apply/overview: what's being filled now, recent runs, and questions waiting for you. */
 export type ApplyOverview = {
   active: RunSummary | null;
+  /** Every run in progress: the one filling plus each form open in its window for you. Missing from older servers. */
+  activeAll?: RunSummary[];
   recent: RunSummary[];
   openQuestions: OpenQuestion[];
   /** Settings › Applying › AI suggestions is on (the Suggest buttons show). Missing from older servers. */
@@ -237,6 +239,22 @@ export type RunView = {
   submitReady: boolean;
   /** The app pressed Submit by itself (automatic mode). */
   autoSubmitted: boolean;
+  /** "Dismiss from list": hidden on the Applying page, never deleted (a sent run still blocks a second application). */
+  hidden: boolean;
+};
+
+/**
+ * POST /jobs/:id/application/finish ("Finish & submit"): `confirm` when the filled form waits in its window and the
+ * app may press Submit after your approval (dashboard or auto mode); otherwise `takeover`: a visible window that reuses
+ * the parked form or fills afresh from the current plan, then hands over. `ai`: what the AI answers step did first.
+ */
+export type FinishResult = {
+  action: 'confirm' | 'takeover';
+  run: RunView;
+  started: boolean;
+  ai: { asked: number; chosen: number; notApplicable: number; rejected: number; notAFit: number } | null;
+  /** Why the AI answers step was skipped or failed (no key, off), shown as a note. */
+  aiNote?: string;
 };
 
 /** Who presses Submit (Settings › Applying). manual: never the app. dashboard: after your approval. auto: by itself when every check passes. */
@@ -259,6 +277,11 @@ export function groupRunsByJob<R extends Pick<RunView, 'id' | 'jobId'>>(runs: R[
     else byJob.set(r.jobId, { latest: r, earlier: [] });
   }
   return [...byJob.values()];
+}
+
+/** Runs that are finished for good on the Applying page: sent (kept, never removed). */
+export function isAppliedRun(r: Pick<RunView, 'state'>): boolean {
+  return SUBMITTED_RUN_STATES.includes(r.state);
 }
 
 /** Whether a run can be removed: finished and not sent (sent runs stop the app from applying twice). */

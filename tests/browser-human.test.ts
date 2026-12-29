@@ -66,7 +66,12 @@ beforeAll(async () => {
 afterAll(async () => {
   await session?.close();
   server?.close();
-  rmSync(dataDir, { recursive: true, force: true });
+  try {
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'EPERM' && code !== 'EBUSY') throw err;
+  }
 });
 
 describe('own Chrome launch', () => {

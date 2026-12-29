@@ -93,6 +93,11 @@ Two Opus implementation agents were running in parallel with a file split. If th
 - The Profile › Application answers bank.
 - Contextual AI answers (phase 3): whitelisted facts only, picks an existing option, marked "AI-chosen — review".
 
+### Update, Dec 1 evening: Finish & submit (see CHANGELOG top entry)
+- Recent runs: one primary **Finish & submit** (`POST /jobs/:id/application/finish`), In progress vs Applied split, Dismiss from list (`apply_runs.hidden_at`), Open scrolls to the Application section.
+- AI answers (`apply-context@2`) on by default, wider scope (logistics, compensation, how-heard, short text); Phone country by code; Transcript (PDF) in Profile › Education. Migration `0010_transcripts_and_run_hiding` (applies when the user's server restarts).
+- Not built: a dashboard-mode path that refills in the background then confirms (it takes over instead when fields are left); client "Suggest (N)" count can overstate (server filters long-form).
+
 ## 6. Real data status (Dec 1, 4 pm)
 - 823 active jobs, 543 eligible. An AI score-eligible batch just finished: **130 Strong, 90 Good, 109 Stretch, 141 Weak, 3 ineligible after reading the description**.
 - **48 score items failed,** all because no description could be fetched: closed postings (410, Workday "closed"), Tesla 403, BMO Workday 429, JavaScript-only pages. They're retryable later.
@@ -140,3 +145,42 @@ Two Opus implementation agents were running in parallel with a file split. If th
 - Terse messages ("rq" means real quick). Wants plain-language status, real numbers and honest "not verified" notes.
 - Likes parallel agents with clear file ownership, and QA with screenshots after each task.
 - Usage limits stop agents often. Resume them after the reset, rather than starting over.
+
+## 11. IN FLIGHT at session end (Dec 1, evening): "Autofill fixes" (Opus agent, may be half done)
+Commit `24f9f0b` holds everything up to the answer system. After it, uncommitted changes added:
+- a browser-profile launcher (Settings › Browser profile);
+- **Greenhouse/Lever-only pulls**, which close the other platforms' active jobs on the next pull. Confirm with the user that this is wanted;
+- a ready-store, and brief 09A polish.
+
+A final agent was then working on the user's last request. Its status is unknown when you read this: run `git status`, typecheck and the full tests, and finish or repair it.
+1. **One submit path per run, "Finish & submit":** it reuses the parked window, or does a fresh takeover fill, even when the plan is stale, then submits per `submitMode`. **Open** must open the job panel at its Application section, not the description.
+2. **Recent runs UI:**
+   - In progress and Applied sections (Applied collapsed);
+   - "Clear finished" removes everything removable;
+   - "Dismiss from list" hides a submitted run without deleting it, keeping the apply-twice guard;
+   - one status pill per row, and "N fields left: …".
+3. **AI answers:** `contextualAnswers` is ON by default, and extended to logistics yes/no questions, desired pay (only from the profile's `minPay`), "how did you hear" (from `heardAbout`), and short factual text. Everything is marked "AI-chosen — review" and gated for auto-submit. Never for sensitive or attestation questions, essays or cover letters. Phone country comes from the phone's +1 code, by code.
+4. **Transcript (PDF) upload** in Profile › Education. It's used for file fields labelled transcript. GPA may be extracted by code only; never a model. Exactly one migration.
+
+User profile gaps still open: Country, GitHub, portfolio, Internship dates.
+
+## 12. NEXT TASK (user, Dec 1): tell company-specific questions apart from general ones
+**Problem.** `normalize.ts` strips company and role names, so "Why do you want to work at Stripe?" and the same question for Ramp collapse to one key. Nothing marks a question's scope, so a company-specific answer can be reused at another company.
+
+**Build:**
+1. **Scope classifier, code first,** in `src/apply/scope.ts`:
+   - **company_specific** when any holds:
+     - the label contains the company name, an alias, a product name from the description, or the domain;
+     - second-person or ownership terms: "our", "we", "us", "this role / team / program / position";
+     - pattern families: "why … (join / work at / interested in)", "what excites you about", "our mission/values", "have you used our product".
+   - **company_factual:** relatives employed here, previously employed here, referred by an employee. These are answered per company by code rules.
+   - **general:** everything else.
+   - Ambiguous wording gets one small structured model call through `src/llm/`, with the LABEL ONLY and no profile values, returning `general | company_specific | job_specific`. Cache the result per normalized label.
+   - Also classify ANSWERS on save: if the answer contains the company name or aliases, the scope becomes company_specific.
+2. **Behavior by scope:**
+   - **general:** saved to `profile.answerBank` and reused everywhere.
+   - **company_factual:** a catalog rule computes the answer per company.
+   - **company_specific:** stored per job only (a new store, or the existing per-job store) and NEVER auto-filled for another company. At most, show it as a "draft to adapt" suggestion; a later option is an AI draft the user approves.
+3. **Normalization:** keep a company-free key for grouping only within the same scope. Never merge company_specific rows across companies in Needs your answers; tag them "Company-specific". Profile › Application answers shows the scope, and the user can change it.
+4. **Tests:** a labeled set of at least 40 labels (general vs company-specific, including tricky ones like "Why this internship?" and "What interests you about this role?"); reuse refusal across companies; answer-contains-company detection. No live model calls (fixture).
+5. **Docs:** SPEC (Answers section) and CHANGELOG.

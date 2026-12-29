@@ -206,7 +206,8 @@ describe('Mark eligible anyway', () => {
 
 describe('the AI fit score keeps the same logic', () => {
   it('matcher version and SCORE_CONFIG are unchanged', () => {
-    expect(MATCHER_VERSION).toBe('rubric@4');
+    // rubric@5 (Dec 2, 2026): the teammate's fact-ID matcher from main, brought over on purpose. Weights unchanged.
+    expect(MATCHER_VERSION).toBe('rubric@5');
     expect(SCORE_CONFIG).toEqual({
       weights: { required: 3, preferred: 1 },
       values: { yes: 1, partial: 0.5, no: 0 },

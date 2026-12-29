@@ -73,9 +73,10 @@ export const EditableSettings = z.object({
   /** Type, move the mouse and pace each form like a person (docs/research/anti-bot-detection.md). */
   humanInput: z.boolean(),
   /**
-   * AI suggestions (brief 05): a Suggest button may ask the apply model to pick an option for situational multiple-choice
-   * questions ("Which of these locations are you in?"), from a whitelist of non-sensitive facts only (city, state,
-   * country, relocation, remote preference, graduation and start dates, target terms, student status). Off by default.
+   * AI answers (brief 05, extended 2026-12-01): Suggest and Finish & submit may ask the apply model to answer questions
+   * your profile can't (an option for situational, logistics, compensation and "how did you hear" questions, or a short
+   * text answer), from a whitelist of non-sensitive facts only (src/apply/context.ts). Each answer is marked for review.
+   * On by default since 2026-12-01; never for sensitive or attestation questions.
    */
   contextualAnswers: z.boolean(),
   /** Automatic submit may send a form with AI-chosen answers you haven't replaced. Off by default: it hands over instead. */
@@ -164,7 +165,7 @@ function envDefaults(keys: { gemini: string; tamu: string }): EditableSettings {
     submitMode: 'manual',
     autoSubmitDailyCap: 15,
     humanInput: true,
-    contextualAnswers: false,
+    contextualAnswers: true,
     autoSubmitAiChosen: false,
     theme: DEFAULT_THEME,
   };
@@ -191,6 +192,9 @@ export function settingsConflict(s: Pick<EditableSettings, 'fillMode' | 'submitM
   return null;
 }
 
+/** Written into settings.json; files without it predate AI answers being on by default. */
+export const SETTINGS_VERSION = 2;
+
 function settingsPath(dataDir: string) {
   return path.join(dataDir, 'settings.json');
 }
@@ -200,7 +204,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   let saved: Partial<EditableSettings> = {};
   const file = settingsPath(dataDir);
   if (existsSync(file)) {
-    const parsed = EditableSettings.partial().safeParse(migrateSettings(JSON.parse(readFileSync(file, 'utf8'))));
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    // AI answers became on by default (settings v2, 2026-12-01): an "off" saved before then was the old default, not a choice.
+    if (raw && typeof raw === 'object' && raw.settingsVersion !== SETTINGS_VERSION && raw.contextualAnswers === false) delete raw.contextualAnswers;
+    const parsed = EditableSettings.partial().safeParse(migrateSettings(raw));
     if (parsed.success) saved = parsed.data;
   }
   const geminiApiKey = overrides.geminiApiKey ?? (process.env.GEMINI_API_KEY ?? '').trim();
@@ -249,7 +256,7 @@ export function missingKeys(cfg: AppConfig): string[] {
 
 export function saveSettings(cfg: AppConfig, next: EditableSettings): AppConfig {
   mkdirSync(cfg.dataDir, { recursive: true });
-  writeFileSync(settingsPath(cfg.dataDir), JSON.stringify(next, null, 2));
+  writeFileSync(settingsPath(cfg.dataDir), JSON.stringify({ settingsVersion: SETTINGS_VERSION, ...next }, null, 2));
   Object.assign(cfg, next);
   return cfg;
 }

@@ -124,9 +124,9 @@ export class Human {
     let lastY = box.y;
     for (let burst = 0; burst < 12; burst++) {
       const mid = box.y + box.height / 2;
-      if (mid >= h * 0.3 && mid <= h * 0.7) return box;
+      if (mid >= h * 0.3 && mid <= h * 0.7) break;
       // Near the top or bottom of the page the band may be unreachable; visible is good enough then.
-      if (burst > 0 && box.y >= 0 && box.y + box.height <= h && Math.abs(box.y - lastY) < 1) return box;
+      if (burst > 0 && box.y >= 0 && box.y + box.height <= h && Math.abs(box.y - lastY) < 1) break;
       lastY = box.y;
       const dir = mid > h * 0.5 ? 1 : -1;
       const need = Math.ceil(Math.abs(mid - h * 0.5) / 100);
@@ -144,16 +144,56 @@ export class Human {
       await this.wait(this.rng.logNormal(500, 0.5));
       box = await this.settled(locator, box);
     }
-    // Inside a scrolled container the page wheel may not reach it: fall back, and say so.
-    if (box.y < 0 || box.y + box.height > h) {
+    // Inside a scrolled container (like a dropdown menu) the page wheel may not expose the element: scroll it into view.
+    const clipped = await locator
+      .evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+          const st = getComputedStyle(p);
+          if (!/auto|scroll|hidden/.test(st.overflowY)) continue;
+          const pr = p.getBoundingClientRect();
+          if (r.top < pr.top || r.bottom > pr.bottom) return true;
+        }
+        return false;
+      })
+      .catch(() => false);
+    if (clipped) {
+      // Scroll only the clipped container (e.g. a dropdown menu list) so the option sits cleanly inside it.
+      await locator.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => undefined);
+      box = await this.settled(locator, box);
+    } else if (box.y < 0 || box.y + box.height > h) {
       this.log(`wheel scrolling couldn't reach an element after ${notches} notches; scrolled it into view directly`);
       await locator.scrollIntoViewIfNeeded();
       box = (await locator.boundingBox()) ?? box;
     }
-    return box;
+    // Clamp the clickable box to any overflow-clipping ancestor so aiming never lands outside a scrolled container.
+    const visible = await locator
+      .evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        let top = r.top;
+        let bottom = r.bottom;
+        let left = r.left;
+        let right = r.right;
+        for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+          const st = getComputedStyle(p);
+          if (/auto|scroll|hidden/.test(st.overflowY)) {
+            const pr = p.getBoundingClientRect();
+            top = Math.max(top, pr.top);
+            bottom = Math.min(bottom, pr.bottom);
+          }
+          if (/auto|scroll|hidden/.test(st.overflowX)) {
+            const pr = p.getBoundingClientRect();
+            left = Math.max(left, pr.left);
+            right = Math.min(right, pr.right);
+          }
+        }
+        return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null;
+      })
+      .catch(() => null);
+    return visible ?? box;
   }
 
-  /** True when the topmost element at the point is the target, inside it, or its label. */
+  /** True when the topmost element at the point is the target, inside it, its label, or its react-select control. */
   private async hits(locator: Locator, p: Point): Promise<boolean> {
     return locator.evaluate(
       (el, pt) => {
@@ -161,7 +201,9 @@ export class Human {
         if (!hit) return false;
         if (el === hit || el.contains(hit)) return true;
         const label = hit.closest('label');
-        return Boolean(label && (label.contains(el) || (el.id && label.htmlFor === el.id)));
+        if (label && (label.contains(el) || (el.id && label.htmlFor === el.id))) return true;
+        const ctrl = el.getAttribute('role') === 'combobox' ? el.closest('.select__control') : null;
+        return Boolean(ctrl && ctrl.contains(hit) && !hit.closest('button, .select__clear-indicator'));
       },
       p,
     );
@@ -173,10 +215,23 @@ export class Human {
    */
   async click(locator: Locator, opts: { text?: boolean } = {}): Promise<void> {
     let box = await this.ensureInView(locator);
+    // react-select shrinks its inline <input role="combobox"> to ~2px wide when empty; aim at its visible value container.
+    const comboBox =
+      box.width < 24
+        ? await locator
+            .evaluate((el) => {
+              if (el.getAttribute('role') !== 'combobox') return null;
+              const vc = el.closest('.select__value-container') ?? el.closest('.select__control');
+              if (!vc) return null;
+              const r = vc.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
+            })
+            .catch(() => null)
+        : null;
+    if (comboBox) box = comboBox;
     let p = aimPoint(box, this.rng, opts.text);
     if (!(await this.hits(locator, p))) {
-      // The aim may land on padding or a covering element: try the exact centre once.
-      box = (await locator.boundingBox()) ?? box;
+      // The aim may land on padding or a covering element: try the exact centre of the visible box once.
       p = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       if (!(await this.hits(locator, p))) throw new Error('Something covers the element, so it was not clicked.');
     }
@@ -194,6 +249,7 @@ export class Human {
     await this.page.mouse.down();
     await this.wait(clamp(this.rng.logNormal(90, 0.25), 45, 180));
     await this.page.mouse.up();
+    if (comboBox) await locator.focus().catch(() => undefined);
     await this.wait(this.rng.logNormal(150, 0.4));
   }
 

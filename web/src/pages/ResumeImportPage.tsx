@@ -112,7 +112,7 @@ export function ResumeImportPage({ id }: { id: number }) {
 
   return (
     <div className="relative h-full overflow-y-auto">
-      <div className="content-container max-w-5xl space-y-6">
+      <div className="content-container max-w-5xl space-y-6 pb-24">
         <div className="flex flex-wrap items-center gap-3">
           <a href="#/profile" className="inline-block py-1.5 text-sm text-slate-400 hover:text-slate-200">
             ← Profile
@@ -163,7 +163,7 @@ export function ResumeImportPage({ id }: { id: number }) {
                 </table></div>
               </Card>
             ))}
-            <div className="sticky bottom-0 flex items-center justify-end gap-2 border-t border-slate-800 bg-slate-950/95 py-3 backdrop-blur">
+            <div className="import-actions sticky bottom-0 flex items-center justify-end gap-2 border-t border-slate-800 bg-slate-950/95 py-3 backdrop-blur">
               <span className="mr-auto text-sm text-slate-300">
                 {checked.size} of {r.items.length} selected
               </span>

@@ -1,22 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { jobs } from '../src/db/schema';
-import { pullJobs } from '../src/jobs/pull';
+import { PULL_ATS_TYPES, pullJobs } from '../src/jobs/pull';
 import { listJobs, patchJob } from '../src/jobs/queries';
 import { detectAts } from '../src/jobs/ats';
 import { SimplifyInternshipsSource } from '../src/jobs/sources/simplify-internships';
 import { FakeSource, fixtureJson, testDb } from './helpers';
 
 type Entry = { id: string; active: boolean; is_visible: boolean; date_posted: number; url: string };
+const ALLOWED = new Set<string>(PULL_ATS_TYPES);
 const SLICE = fixtureJson<unknown[]>('listings-slice.json');
 const VALID = SLICE.filter((e): e is Entry => typeof e === 'object' && e !== null && 'date_posted' in e && typeof (e as Entry).active === 'boolean');
 const NEWEST = Math.max(...VALID.map((e) => e.date_posted));
 const NOW = (NEWEST + 3600) * 1000;
 const activeWithin = (days: number | null) =>
-  VALID.filter((e) => e.active && e.is_visible && (days === null || e.date_posted >= NOW / 1000 - days * 86400)).length;
+  VALID.filter((e) => e.active && e.is_visible && ALLOWED.has(detectAts(e.url)) && (days === null || e.date_posted >= NOW / 1000 - days * 86400)).length;
 
 describe('pullJobs', () => {
-  it('adds active postings inside the window, counts malformed entries, and maps ATS types', async () => {
+  it('adds active Greenhouse and Lever postings inside the window, counts malformed entries, and skips other ATS platforms', async () => {
     const db = testDb();
     const res = await pullJobs(db, new FakeSource(SLICE), { windowDays: 7, now: NOW });
     expect(res.added).toBe(activeWithin(7));
@@ -26,7 +27,10 @@ describe('pullJobs', () => {
     expect(res.closed).toBe(0);
     const rows = db.select().from(jobs).all();
     expect(rows.every((r) => r.active)).toBe(true);
-    for (const r of rows) expect(r.atsType).toBe(detectAts(r.url));
+    for (const r of rows) {
+      expect(r.atsType).toBe(detectAts(r.url));
+      expect(ALLOWED.has(r.atsType)).toBe(true);
+    }
     expect(listJobs(db).every((j) => j.isNew)).toBe(true);
   });
 
@@ -87,6 +91,22 @@ describe('pullJobs', () => {
     const db = testDb();
     const source = { id: 'simplify-internships', pull: async () => Promise.reject(new Error('boom')) };
     await expect(pullJobs(db, source, { windowDays: 7, now: NOW })).rejects.toThrow('boom');
+  });
+
+  it('closes previously pulled non-Greenhouse/Lever jobs on the next pull even if ETag matches, then resumes 304', async () => {
+    const db = testDb();
+    const source = new FakeSource(SLICE);
+    await pullJobs(db, source, { windowDays: 7, now: NOW, atsTypes: ['greenhouse', 'lever', 'workday', 'ashby'] });
+    expect(db.select().from(jobs).all().some((j) => j.atsType === 'workday' && j.active)).toBe(true);
+
+    const narrowed = await pullJobs(db, source, { windowDays: 7, now: NOW });
+    expect(source.calls[1]!.etag).toBeNull();
+    expect(narrowed.closed).toBeGreaterThan(0);
+    expect(db.select().from(jobs).all().filter((j) => j.active).every((j) => ALLOWED.has(j.atsType))).toBe(true);
+
+    const cached = await pullJobs(db, source, { windowDays: 7, now: NOW });
+    expect(source.calls[2]!.etag).toBe('"v1"');
+    expect(cached.notModified).toBe(true);
   });
 });
 

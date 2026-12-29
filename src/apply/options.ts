@@ -18,7 +18,9 @@ export type OptionKind =
   | 'year'
   | 'gpa'
   | 'country'
-  | 'state';
+  | 'state'
+  | 'school'
+  | 'major';
 
 export const low = (s: string) => s.toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim();
 
@@ -62,7 +64,11 @@ export function orientationMeaning(text: string): string | null {
 
 // ---------- degrees ----------
 
-export type DegreeMeaning = { level: 'high_school' | 'associate' | 'bachelor' | 'master' | 'doctorate' | 'mba'; status: 'in_progress' | 'completed' | null };
+export type DegreeMeaning = {
+  level: 'high_school' | 'associate' | 'bachelor' | 'master' | 'doctorate' | 'mba';
+  track?: 'science' | 'arts' | 'engineering' | null;
+  status: 'in_progress' | 'completed' | null;
+};
 
 export function degreeMeaning(text: string): DegreeMeaning | null {
   const t = low(text);
@@ -74,27 +80,115 @@ export function degreeMeaning(text: string): DegreeMeaning | null {
   else if (/associate/.test(t)) level = 'associate';
   else if (/high school|ged\b|secondary/.test(t)) level = 'high_school';
   if (!level) return null;
+  let track: DegreeMeaning['track'] = null;
+  if (/\bb\.?s\.?c?\b|\bm\.?s\.?c?\b|\bof science\b|\bin science\b/.test(t)) track = 'science';
+  else if (/\bb\.?a\.?\b|\bm\.?a\.?\b|\bof arts\b|\bin arts\b/.test(t)) track = 'arts';
+  else if (/\bb\.?eng\b|\bm\.?eng\b|\bof engineering\b/.test(t)) track = 'engineering';
   const status = /in progress|pursuing|currently|enrolled|expected|candidate|student|working toward|in pursuit/.test(t)
     ? 'in_progress'
     : /completed|graduated|earned|received|holder|obtained|conferred/.test(t)
       ? 'completed'
       : null;
-  return { level, status };
+  return { level, ...(track ? { track } : {}), status };
 }
 
-/** Your degree from Education, with "in progress" when graduation is in the future. */
+/** Your degree from Education, using completion status and BS/BA/MS/MA track when multiple options share a level. */
 export function pickDegree(want: DegreeMeaning, options: FormOption[]): FormOption | null {
   const same = options.filter((o) => degreeMeaning(o.label)?.level === want.level);
   if (same.length === 1) return same[0]!;
-  if (same.length === 0 || !want.status) return null;
-  const byStatus = same.filter((o) => degreeMeaning(o.label)?.status === want.status);
-  if (byStatus.length === 1) return byStatus[0]!;
-  // "Bachelor's" next to "Bachelor's (in progress)": the plain one means completed.
-  if (byStatus.length === 0 && want.status === 'completed') {
-    const plain = same.filter((o) => degreeMeaning(o.label)?.status === null);
-    return plain.length === 1 ? plain[0]! : null;
+  if (same.length === 0) return null;
+  let pool = same;
+  if (want.status) {
+    const byStatus = same.filter((o) => degreeMeaning(o.label)?.status === want.status);
+    if (byStatus.length === 1) return byStatus[0]!;
+    if (byStatus.length > 0) pool = byStatus;
+    // "Bachelor's" next to "Bachelor's (in progress)": the plain one means completed.
+    else if (want.status === 'completed') {
+      const plain = same.filter((o) => degreeMeaning(o.label)?.status === null);
+      if (plain.length === 1) return plain[0]!;
+      if (plain.length > 0) pool = plain;
+    }
+  }
+  if (want.track) {
+    const byTrack = pool.filter((o) => degreeMeaning(o.label)?.track === want.track);
+    if (byTrack.length === 1) return byTrack[0]!;
   }
   return null;
+}
+
+// ---------- schools and majors ----------
+
+const normSchool = (s: string) =>
+  low(s)
+    .replace(/\s*\([a-z]{2,4}\)\s*$/i, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .replace(/^the /, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Match a school against campus/state-tagged options without guessing between distinct campuses. */
+export function pickSchool(value: string, options: FormOption[], hints: { city?: string; state?: string } = {}): FormOption | null {
+  const w = normSchool(value);
+  if (!w) return null;
+  const exact = options.filter((o) => normSchool(o.label) === w);
+  if (exact.length === 1) return exact[0]!;
+  // Prefix/campus match: e.g. "Texas A&M University" vs "Texas A&M University - College Station" or vice versa.
+  const campus = options.filter((o) => {
+    const n = normSchool(o.label);
+    return n.startsWith(`${w} `) || w.startsWith(`${n} `);
+  });
+  if (campus.length === 1) return campus[0]!;
+  if (campus.length > 1) {
+    const city = low(hints.city ?? '').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (city.length >= 3) {
+      const byCity = campus.filter((o) => normSchool(o.label).includes(city));
+      if (byCity.length === 1) return byCity[0]!;
+    }
+    const st = (hints.state ?? '').trim();
+    if (st.length >= 2) {
+      const stRe = new RegExp(`\\(${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)|\\b${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      const byState = campus.filter((o) => stRe.test(o.label));
+      if (byState.length === 1) return byState[0]!;
+    }
+  }
+  return null;
+}
+
+const MAJOR_GROUPS: string[][] = [
+  ['computer science', 'cs', 'comp sci', 'computer sciences', 'computer and information sciences', 'computer science and engineering'],
+  ['computer engineering', 'ce', 'cpe'],
+  ['electrical and computer engineering', 'ece'],
+  ['electrical engineering', 'ee'],
+  ['software engineering', 'swe'],
+  ['data science', 'ds'],
+  ['mechanical engineering', 'me'],
+  ['mathematics', 'math'],
+  ['applied mathematics', 'applied math'],
+  ['information technology', 'it'],
+  ['information systems', 'is', 'management information systems', 'mis'],
+  ['artificial intelligence', 'ai', 'machine learning', 'ai and ml'],
+];
+
+const normMajor = (s: string) =>
+  low(s)
+    .replace(/\s*\((?:b\.?s\.?|b\.?a\.?|m\.?s\.?|m\.?a\.?|ph\.?d\.?|b\.?eng\.?|m\.?eng\.?)\)\s*$/i, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Match a major / discipline against exact normalized names first, then unambiguous canonical aliases. */
+export function pickMajor(value: string, options: FormOption[]): FormOption | null {
+  const w = normMajor(value);
+  if (!w) return null;
+  const exact = options.filter((o) => normMajor(o.label) === w);
+  if (exact.length === 1) return exact[0]!;
+  if (exact.length > 1) return null;
+  const group = MAJOR_GROUPS.find((g) => g.includes(w));
+  if (!group) return null;
+  const syn = options.filter((o) => group.includes(normMajor(o.label)));
+  return syn.length === 1 ? syn[0]! : null;
 }
 
 // ---------- numbers: years, GPA ----------
@@ -161,7 +255,12 @@ export function stateMeaning(text: string, states: Record<string, string>): stri
 }
 
 /** The single option that means the same as `value`, or null. */
-export function pickByMeaning(kind: OptionKind, value: string, options: FormOption[], extra: { states?: Record<string, string> } = {}): FormOption | null {
+export function pickByMeaning(
+  kind: OptionKind,
+  value: string,
+  options: FormOption[],
+  extra: { states?: Record<string, string>; schoolHints?: { city?: string; state?: string } } = {},
+): FormOption | null {
   const only = (fn: (s: string) => string | null) => {
     const want = fn(value);
     if (want === null) return null;
@@ -191,6 +290,10 @@ export function pickByMeaning(kind: OptionKind, value: string, options: FormOpti
       return only(countryMeaning);
     case 'state':
       return extra.states ? only((s) => stateMeaning(s, extra.states!)) : null;
+    case 'school':
+      return pickSchool(value, options, extra.schoolHints);
+    case 'major':
+      return pickMajor(value, options);
     default:
       return null;
   }
@@ -210,8 +313,8 @@ export function eeoMeaning(kind: EeoKind, text: string): string | null {
   if (isDecline(t) || /self[- ]identify|not want to answer|wish to answer|prefer not/.test(t)) return 'decline';
   switch (kind) {
     case 'gender':
-      if (/^(male|man)$/.test(t)) return 'male';
-      if (/^(female|woman)$/.test(t)) return 'female';
+      if (/^(?:cis(?:gender)?\s+)?(?:male|man)(?:\s*\/\s*(?:male|man))?(?:\s*\(.*\))?$/.test(t)) return 'male';
+      if (/^(?:cis(?:gender)?\s+)?(?:female|woman)(?:\s*\/\s*(?:female|woman))?(?:\s*\(.*\))?$/.test(t)) return 'female';
       if (/non[- ]?binary/.test(t)) return 'nonbinary';
       return null;
     case 'hispanic':

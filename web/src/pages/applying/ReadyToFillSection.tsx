@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api';
 import { Badge, Button, Card } from '../../components/ui';
@@ -6,6 +6,7 @@ import { useToast } from '../../components/toast';
 import { VERDICT_COLOR } from '../../format';
 import type { QueueStatus, ReadyToFill } from '../../../../src/shared/queue';
 import { QUEUE_KEY, useQueue } from '../../queue';
+import { useReadySelection } from './ready-store';
 
 const READY_KEY = ['queue-ready'];
 
@@ -30,14 +31,19 @@ export function ReadyToFillSection({ onOpen }: { onOpen: (jobId: number) => void
     if (count !== undefined) void qc.invalidateQueries({ queryKey: READY_KEY });
   }, [count, qc]);
 
-  const [ticked, setTicked] = useState<Set<number> | null>(null);
+  const d = q.data;
+  const jobs = useMemo(() => d?.jobs ?? [], [d?.jobs]);
+  const jobIds = useMemo(() => jobs.map((j) => j.jobId), [jobs]);
+  const perClick = d?.perClick ?? 25;
+  const { pickedIds, toggle, uncheckAll, selectAll, prune } = useReadySelection(jobIds, perClick);
+
   const [confirming, setConfirming] = useState(false);
   const start = useMutation({
     mutationFn: (jobIds: number[]) => api<{ added: number; capped: boolean; status: QueueStatus; ready: ReadyToFill }>('/queue/confirm-fill', { body: { jobIds } }),
-    onSuccess: (r) => {
+    onSuccess: (r, sentIds) => {
       qc.setQueryData(QUEUE_KEY, r.status);
       qc.setQueryData(READY_KEY, r.ready);
-      setTicked(null);
+      prune(sentIds);
       setConfirming(false);
       toast(r.added ? `Queued ${r.added} application${r.added === 1 ? '' : 's'} to fill. They fill one at a time; you can leave this page.` : 'Nothing was queued: the list changed. Check it and try again.', r.added ? 'success' : 'info');
     },
@@ -57,7 +63,7 @@ export function ReadyToFillSection({ onOpen }: { onOpen: (jobId: number) => void
     mutationFn: (ids: number[]) => setStatus(ids, 'new'),
     onSuccess: (_r, ids) => {
       refreshAll();
-      setTicked(null);
+      prune(ids);
       setClearing(false);
       const what = ids.length === 1 ? (q.data?.jobs.find((j) => j.jobId === ids[0])?.company ?? 'Job') : `${ids.length} jobs`;
       toast(`${what} removed from Ready to fill (back to New).`, 'info', {
@@ -70,7 +76,6 @@ export function ReadyToFillSection({ onOpen }: { onOpen: (jobId: number) => void
     onError: (e) => toast((e as Error).message, 'error'),
   });
 
-  const d = q.data;
   if (!d) return null;
   if (d.fillMode === 'off') {
     return (
@@ -79,15 +84,7 @@ export function ReadyToFillSection({ onOpen }: { onOpen: (jobId: number) => void
       </Card>
     );
   }
-  const jobs = d.jobs;
-  const picked = ticked ? jobs.filter((j) => ticked.has(j.jobId)) : jobs.slice(0, d.perClick);
-  const pickedIds = new Set(picked.map((j) => j.jobId));
-  const toggle = (id: number) => {
-    const next = new Set(pickedIds);
-    if (next.has(id)) next.delete(id);
-    else if (next.size < d.perClick) next.add(id);
-    setTicked(next);
-  };
+  const picked = jobs.filter((j) => pickedIds.has(j.jobId));
   const left = Math.max(0, d.dailyFillCap - d.fillsToday);
   const n = picked.length;
 
@@ -139,13 +136,28 @@ export function ReadyToFillSection({ onOpen }: { onOpen: (jobId: number) => void
       {jobs.length === 0 ? (
         <p className="text-sm text-slate-400">Nothing ready. Greenhouse and Lever jobs you mark Interested (in Swipe, on the board or in a job's panel) wait here.</p>
       ) : (
-        <ul className="-mx-6 -mb-5 divide-y divide-slate-800">
+        <>
+          <div className="-mx-6 mb-1 flex items-center justify-between border-b border-slate-800 px-6 pb-2 text-xs text-slate-400">
+            <span>{n} of {jobs.length} selected</span>
+            <div className="flex items-center gap-2">
+              {n > 0 ? (
+                <Button size="sm" variant="ghost" onClick={uncheckAll} title="Uncheck every job here without removing them from Ready to fill">
+                  Uncheck all
+                </Button>
+              ) : (
+                <Button size="sm" variant="ghost" onClick={selectAll}>
+                  Select {jobs.length > d.perClick ? `first ${d.perClick}` : 'all'}
+                </Button>
+              )}
+            </div>
+          </div>
+          <ul className="-mx-6 -mb-5 divide-y divide-slate-800">
           {jobs.map((j) => {
             const on = pickedIds.has(j.jobId);
             return (
-              <li key={j.jobId} className="flex items-center gap-3 px-6 py-2">
+              <li key={j.jobId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-6 py-2">
                 <input type="checkbox" checked={on} disabled={!on && pickedIds.size >= d.perClick} onChange={() => toggle(j.jobId)} aria-label={`Fill ${j.company} · ${j.title}`} />
-                <button type="button" className="min-w-0 flex-1 truncate py-1 text-left text-sm text-slate-200 hover:text-accent" onClick={() => onOpen(j.jobId)}>
+                <button type="button" className="min-w-[10rem] flex-1 truncate py-1 text-left text-sm text-slate-200 hover:text-accent" onClick={() => onOpen(j.jobId)}>
                   {j.company} · {j.title}
                 </button>
                 {j.score !== null ? (
@@ -170,7 +182,8 @@ export function ReadyToFillSection({ onOpen }: { onOpen: (jobId: number) => void
               </li>
             );
           })}
-        </ul>
+          </ul>
+        </>
       )}
       {jobs.length > n && n > 0 && <p className="mt-6 text-[11px] text-slate-500">{jobs.length - n} more stay here for another click.</p>}
     </Card>

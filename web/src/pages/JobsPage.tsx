@@ -384,7 +384,7 @@ export function JobsPage() {
               <option value="ineligible">Ineligible ({ineligibleCount.toLocaleString()})</option>
             </Select>
           </label>
-          <span className="results-count" aria-live="polite">{rows.length.toLocaleString()} results</span>
+          <span className="results-count" aria-live="polite">{rows.length.toLocaleString()} {rows.length === 1 ? 'result' : 'results'}</span>
         </span>
       </div>
       <JobFilters filters={filters} set={set} options={options} showClosed={showClosed} setShowClosed={(value) => { setShowClosed(value); setSelection({}); }} reset={resetFilters} profileAvailable={!!profileQ.data} />

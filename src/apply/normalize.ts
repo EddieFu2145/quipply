@@ -45,8 +45,10 @@ const CANON_WORDS: [RegExp, string][] = [
   [/\bu\.?\s?s\.?\s?a\.?\b|\bu\.s\.(?=\s|$)|\bunited states of america\b/g, 'united states'],
   [/\bus\b(?= (?:citizen|person|work|employer|company|based|government|national|resident))/g, 'united states'],
   [/\bu\.s\b/g, 'united states'],
-  // "in the US" / "work in the U.S." (not "contact us": only after "the").
+  // "in the US" / "work in the U.S." (not "contact us": only after "the"/"in" or before a country-context word).
   [/\bthe us\b/g, 'the united states'],
+  [/\bin us\b/g, 'in united states'],
+  [/\bus\b(?=\s+(?:sponsorship|visa|citizenship|authorization|eligibility|office|location))/g, 'united states'],
   [/\bauthorised\b/g, 'authorized'],
   [/\bauthorisation\b/g, 'authorization'],
   [/\bsponsor(?:ed|ing)?\b/g, 'sponsorship'],
@@ -63,13 +65,21 @@ const CANON_WORDS: [RegExp, string][] = [
   [/\bgrad\b/g, 'graduation'],
 ];
 
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Replace whole-token occurrences of a company or role name so short names ("EA", "AI") never corrupt words. */
+export function replaceWholeToken(text: string, needle: string, placeholder: string): string {
+  const re = new RegExp(`(?<![a-z0-9])${escapeRe(needle)}(?![a-z0-9])`, 'g');
+  return text.replace(re, placeholder);
+}
+
 /** Lowercase, unify quotes and dashes, drop required marks and the company / role name. Shared with v1. */
 export function baseClean(label: string, company = '', role = ''): string {
   let s = label.toLowerCase().replace(/[✱*]/g, ' ').replace(/[‘’`]/g, "'").replace(/[“”]/g, '"').replace(/[‐-―]/g, '-').replace(/\u00a0/g, ' ');
   const c = company.trim().toLowerCase();
-  if (c.length >= 2) s = s.split(c).join('{company}');
+  if (c.length >= 2) s = replaceWholeToken(s, c, '{company}');
   const r = role.trim().toLowerCase();
-  if (r.length >= 4) s = s.split(r).join('{role}');
+  if (r.length >= 4) s = replaceWholeToken(s, r, '{role}');
   return s.replace(/\s+/g, ' ').trim();
 }
 

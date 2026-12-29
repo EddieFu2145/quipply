@@ -2,11 +2,11 @@ import path from 'node:path';
 import { mkdirSync, rmSync } from 'node:fs';
 import { and, desc, eq, gte, inArray, isNotNull } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { applyRuns, jobs, resumes, workItems } from '../db/schema';
+import { applyRuns, jobs, resumes, transcripts, workItems } from '../db/schema';
 import { fieldsForYou, outlineFields, watchSubmit, watchSubmitRaw, watchTakeover, watchTakeoverRaw, type SubmitOutcome, type TakeoverOutcome } from './takeover';
 import { parseGreenhouseUrl, parseLeverUrl } from '../jobs/describe/fetchers';
 import type { Page } from 'playwright';
-import type { FieldResult, FillStatus, RunState, RunStep, RunSummary, RunView, SubmitMode } from '../shared/apply';
+import type { AnswerValue, FieldResult, FillStatus, PlannedField, RunState, RunStep, RunSummary, RunView, SubmitMode } from '../shared/apply';
 import { ACTIVE_RUN_STATES, AUTO_SUBMIT_SITES, COMPANY_COOLDOWN_DAYS, SUBMITTED_RUN_STATES } from '../shared/apply';
 import { UserError } from '../profile/resumes';
 import { getProfile } from '../profile/service';
@@ -21,9 +21,10 @@ import { waitForVerification, type EmailFind, type MailSource } from '../email';
 import { hostMatches } from '../email/extract';
 import type { Box } from '../browser/human/pointer';
 import { currentPlan, savedAnswers } from './service';
-import { hostedFormUrl, openAndFillGreenhouse } from './greenhouse-fill';
+import { educationFor, fillGreenhouseForm, hostedFormUrl, openAndFillGreenhouse } from './greenhouse-fill';
 import { agentFormUrl, openAndFillWithAgent, type AgentLlm } from './agent';
 import { verifyFilled } from './verify';
+import { phoneCountry } from './catalog';
 
 /**
  * Filling runs. One run at a time across the app, at most one active run per job (enforced by a unique index), every
@@ -159,28 +160,69 @@ export function emailFoundFor(db: Db, jobId: number): EmailFind | null {
 }
 
 /**
- * A background run that ended needing you keeps its off-screen window, with the form filled, so a takeover (or an
- * approved submit) can use that same window instead of refilling. Only one: it holds the browser profile, so any
- * new run closes it.
+ * Background runs that ended needing you (or ready for review) keep their off-screen window open with the form filled,
+ * so a takeover or approved submit can reuse that window instead of refilling. Capped at MAX_PARKED windows.
  */
-type Parked = { runId: number; jobId: number; inputsKey: string; session: PageSession };
-let parked: Parked | null = null;
+type Parked = { runId: number; jobId: number; inputsKey: string; session: PageSession; fields: FieldResult[] };
+const MAX_PARKED = 5;
+const parked = new Map<number, Parked>();
 
-async function closeParked(): Promise<void> {
-  const p = parked;
-  parked = null;
-  if (p) await p.session.close().catch(() => undefined);
+async function closeParked(jobId?: number): Promise<void> {
+  if (jobId !== undefined) {
+    const p = parked.get(jobId);
+    parked.delete(jobId);
+    if (p) await p.session.close().catch(() => undefined);
+    return;
+  }
+  const all = [...parked.values()];
+  parked.clear();
+  for (const p of all) await p.session.close().catch(() => undefined);
 }
 
-function park(runId: number, jobId: number, inputsKey: string, session: PageSession) {
-  parked = { runId, jobId, inputsKey, session };
+function park(runId: number, jobId: number, inputsKey: string, session: PageSession, fields: FieldResult[]) {
+  if (parked.has(jobId)) void closeParked(jobId);
+  while (parked.size >= MAX_PARKED) {
+    const oldest = parked.values().next().value;
+    if (!oldest) break;
+    void closeParked(oldest.jobId);
+  }
+  parked.set(jobId, { runId, jobId, inputsKey, session, fields });
   try {
     session.page.on('close', () => {
-      if (parked?.runId === runId) parked = null;
+      if (parked.get(jobId)?.runId === runId) parked.delete(jobId);
     });
   } catch {
     /* detached: nothing to listen to */
   }
+}
+
+const sameAnswer = (a: AnswerValue | null, b: AnswerValue | null) => JSON.stringify(a) === JSON.stringify(b);
+
+function deltaFields(prev: FieldResult[], planFields: PlannedField[]): PlannedField[] {
+  const byKey = new Map(prev.map((f) => [f.key, f]));
+  return planFields.filter((f) => {
+    if (f.status !== 'answered') return false;
+    const old = byKey.get(f.key);
+    return !old || old.status !== 'filled' || !sameAnswer(old.value, f.value);
+  });
+}
+
+function mergeTopUp(prev: FieldResult[], added: FieldResult[], planFields: PlannedField[], deltaKeys: Set<string>): FieldResult[] {
+  const addedMap = new Map(added.filter((f) => deltaKeys.has(f.key)).map((f) => [f.key, f]));
+  const planMap = new Map(planFields.map((f) => [f.key, f]));
+  const out = prev.map((f) => {
+    const upd = addedMap.get(f.key);
+    if (upd) return upd;
+    const pf = planMap.get(f.key);
+    if (pf && f.status === 'skipped' && f.planned !== pf.status) {
+      return { ...f, planned: pf.status, value: pf.value, source: pf.source, note: pf.note };
+    }
+    return f;
+  });
+  for (const f of added) {
+    if (!out.some((o) => o.key === f.key)) out.push(f);
+  }
+  return out;
 }
 
 const AUTO_PREFIX = 'Auto-submit';
@@ -190,7 +232,8 @@ export const AUTO_SUBMIT_GAP_MS = 60_000;
 function toView(row: RunRow, currentKey: string | null): RunView {
   const counts: Record<FillStatus, number> = { filled: 0, failed: 0, unverified: 0, skipped: 0 };
   for (const f of row.fields) counts[f.status]++;
-  const windowOpen = openWindows.has(row.id) || parked?.runId === row.id;
+  const p = parked.get(row.jobId);
+  const windowOpen = openWindows.has(row.id) || p?.runId === row.id;
   const stale = currentKey !== null && currentKey !== row.planInputsKey;
   return {
     id: row.id,
@@ -208,8 +251,9 @@ function toView(row: RunRow, currentKey: string | null): RunView {
     stale,
     windowOpen,
     wiped: wipedRuns.has(row.id),
-    submitReady: row.state === 'ready_for_review' && parked?.runId === row.id && !stale && counts.failed === 0 && counts.unverified === 0,
+    submitReady: row.state === 'ready_for_review' && p?.runId === row.id && !stale && counts.failed === 0 && counts.unverified === 0,
     autoSubmitted: row.steps.some((s) => s.message.startsWith(AUTO_PREFIX)) && SUBMITTED_RUN_STATES.includes(row.state),
+    hidden: row.hiddenAt !== null && row.hiddenAt !== undefined,
   };
 }
 
@@ -280,6 +324,11 @@ function defaultResume(db: Db) {
   return db.select({ filePath: resumes.filePath, originalName: resumes.originalName }).from(resumes).where(eq(resumes.isDefault, true)).get() ?? null;
 }
 
+/** The default transcript (Profile › Education), for a form's transcript upload. */
+function defaultTranscriptFile(db: Db) {
+  return db.select({ filePath: transcripts.filePath, originalName: transcripts.originalName }).from(transcripts).where(eq(transcripts.isDefault, true)).get() ?? null;
+}
+
 /**
  * Start filling a job's form in the background. Idempotent: if the last run finished ready for review from
  * the same plan and its window is still open, it's returned instead of filling again. Refuses when another run is
@@ -303,11 +352,9 @@ export function startRun(db: Db, jobId: number, opts: { allowIncomplete?: boolea
   if (last && !lastFailed && (last.state === 'ready_for_review' || last.state === 'needs_input') && last.planInputsKey === plan.inputsKey) {
     return { run: toView(last, plan.inputsKey), started: false };
   }
-  const busy = db.select({ id: applyRuns.id, jobId: applyRuns.jobId }).from(applyRuns).where(isNotNull(applyRuns.active)).get();
-  if (busy) {
-    if (busy.jobId === jobId) return { run: latestRun(db, jobId)!, started: false };
-    throw new UserError('Another application is being filled. One at a time for now.', 409);
-  }
+  if (activeRunFor(db, jobId)) return { run: latestRun(db, jobId)!, started: false };
+  // Forms open in their windows don't block; only one fill drives the browser at a time.
+  if (browserBusy(db)) throw new UserError('Another application is being filled right now. Try again when it finishes.', 409);
   const now = Date.now();
   const row = db
     .insert(applyRuns)
@@ -315,6 +362,46 @@ export function startRun(db: Db, jobId: number, opts: { allowIncomplete?: boolea
     .returning()
     .get();
   return { run: toView(row, plan.inputsKey), started: true };
+}
+
+// ---------- who is using the browser ----------
+
+const activeRunFor = (db: Db, jobId: number) =>
+  db.select({ id: applyRuns.id }).from(applyRuns).where(and(eq(applyRuns.jobId, jobId), isNotNull(applyRuns.active))).get();
+
+/**
+ * A run other than `exceptRunId` that is (or is about to be) driving the browser: queued, opening, filling or
+ * submitting. Forms waiting in their windows for you (taking_over) don't count, so several can be open at once.
+ * Earlier-queued runs count only when `before` is given (a waiting takeover lets earlier ones go first).
+ */
+export function browserBusy(db: Db, opts: { exceptRunId?: number; before?: number } = {}): { id: number; jobId: number; state: RunState } | null {
+  const rows = db.select({ id: applyRuns.id, jobId: applyRuns.jobId, state: applyRuns.state }).from(applyRuns).where(isNotNull(applyRuns.active)).all();
+  return (
+    rows.find(
+      (r) => r.id !== opts.exceptRunId && r.state !== 'taking_over' && (r.state !== 'queued' || opts.before === undefined || r.id < opts.before),
+    ) ?? null
+  );
+}
+
+const TAKEOVER_WAIT_MS = 10 * 60_000;
+
+/** A takeover you asked for while another form is filling: wait for it (your click started this; it isn't a timer). */
+async function waitForBrowser(db: Db, runId: number, deps: RunDeps): Promise<'ok' | 'cancelled' | 'timeout'> {
+  const pollMs = deps.pollMs ?? 1000;
+  const until = Date.now() + TAKEOVER_WAIT_MS;
+  let told = false;
+  for (;;) {
+    if (db.select({ c: applyRuns.cancelRequested }).from(applyRuns).where(eq(applyRuns.id, runId)).get()?.c) return 'cancelled';
+    const busy = browserBusy(db, { exceptRunId: runId, before: runId });
+    if (!busy) return 'ok';
+    if (Date.now() > until) return 'timeout';
+    if (!told) {
+      const j = db.select({ company: jobs.company }).from(jobs).where(eq(jobs.id, busy.jobId)).get();
+      step(db, runId, 'info', `waiting for the ${j?.company ?? 'other'} form to finish filling; this one opens next`);
+      told = true;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
 }
 
 // ---------- handing a window to you ----------
@@ -400,11 +487,8 @@ export function startTakeover(db: Db, jobId: number): { run: RunView; started: b
   if (!cur) throw new UserError('Prepare the application first.', 409);
   if (!fillerFor(cur.job.url)) throw new UserError('Filling in a window supports Greenhouse and Lever forms so far.', 409);
   assertNotSubmitted(db, jobId);
-  const busy = db.select({ id: applyRuns.id, jobId: applyRuns.jobId }).from(applyRuns).where(isNotNull(applyRuns.active)).get();
-  if (busy) {
-    if (busy.jobId === jobId) return { run: latestRun(db, jobId)!, started: false };
-    throw new UserError('Another application is being filled. One at a time for now.', 409);
-  }
+  // Several forms can be open for you at once. If another one is filling, this one waits its turn (executeTakeover).
+  if (activeRunFor(db, jobId)) return { run: latestRun(db, jobId)!, started: false };
   const now = Date.now();
   const row = db
     .insert(applyRuns)
@@ -427,21 +511,54 @@ export async function executeTakeover(db: Db, runId: number, deps: RunDeps): Pro
   const key = cur.plan.inputsKey;
   const done = (view: RunView) => ({ run: view, finished: Promise.resolve(view) });
 
+  const turn = await waitForBrowser(db, runId, deps);
+  if (turn === 'cancelled') return done(toView(step(db, runId, 'cancelled', 'cancelled by you'), key));
+  if (turn === 'timeout') return done(toView(step(db, runId, 'failed', 'Another form was still filling after 10 minutes. Try again.', { error: 'browser busy' }), key));
+
   let session: PageSession | null = null;
   try {
     let fields: FieldResult[];
     let captcha: string | null;
-    const reuse = parked && parked.jobId === run.jobId && parked.inputsKey === key && parked.session.show ? parked : null;
-    if (reuse) {
-      parked = null;
+    const reuse = parked.get(run.jobId);
+    const canReuse = Boolean(reuse && reuse.session.show);
+    const delta = reuse ? deltaFields(reuse.fields, cur.plan.fields) : [];
+    const canTopUp = canReuse && (reuse!.inputsKey === key || delta.length === 0 || fillerFor(cur.job.url) === 'greenhouse');
+    if (canReuse && reuse && canTopUp) {
+      parked.delete(run.jobId);
       session = reuse.session;
-      const from = db.select({ fields: applyRuns.fields, captcha: applyRuns.captcha }).from(applyRuns).where(eq(applyRuns.id, reuse.runId)).get()!;
-      fields = from.fields;
-      captcha = from.captcha;
-      step(db, runId, 'filling', 'showing the window the background fill left open (nothing refilled)');
+      const from = db.select({ fields: applyRuns.fields, captcha: applyRuns.captcha }).from(applyRuns).where(eq(applyRuns.id, reuse.runId)).get();
+      const baseFields = from?.fields ?? reuse.fields;
+      captcha = from?.captcha ?? null;
+      if (delta.length > 0 && fillerFor(cur.job.url) === 'greenhouse') {
+        step(db, runId, 'filling', `topping up ${delta.length} newly answered field(s) in the waiting window`);
+        const page = session.attach ? await session.attach() : session.page;
+        const { data: profile } = getProfile(db);
+        const resume = defaultResume(db);
+        const transcript = defaultTranscriptFile(db);
+        const settings = settingsOf(deps);
+        const human = settings.humanInput ? new Human(page, { speed: deps.humanSpeed ?? 1, log: (m) => void step(db, runId, 'info', m) }) : null;
+        const deltaOutcome = await fillGreenhouseForm(page, delta, {
+          resumePath: resume?.filePath ?? null,
+          resumeName: resume?.originalName,
+          transcriptPath: transcript?.filePath ?? null,
+          transcriptName: transcript?.originalName,
+          country: phoneCountry(profile) ?? '',
+          schoolHints: { city: profile.contact.city, state: profile.contact.state },
+          education: educationFor(profile.education),
+          log: (m) => void step(db, runId, 'info', m),
+          cancelled: () => Boolean(db.select({ c: applyRuns.cancelRequested }).from(applyRuns).where(eq(applyRuns.id, runId)).get()?.c),
+          progress: () => undefined,
+          human,
+        });
+        fields = mergeTopUp(baseFields, deltaOutcome.fields, cur.plan.fields, new Set(delta.map((d) => d.key)));
+        captcha = deltaOutcome.captcha ?? captcha;
+      } else {
+        step(db, runId, 'opening', 'showing the window the background fill left open (nothing refilled)');
+        fields = reuse.inputsKey === key ? baseFields : mergeTopUp(baseFields, [], cur.plan.fields, new Set());
+      }
       save(db, runId, { fields, captcha });
     } else {
-      await closeParked();
+      await closeParked(run.jobId);
       step(db, runId, 'opening', 'opening a Chrome window');
       session = await (deps.openVisible ?? deps.openPage)();
       step(db, runId, 'filling', 'filling the form while you watch');
@@ -465,12 +582,20 @@ export async function executeTakeover(db: Db, runId: number, deps: RunDeps): Pro
   }
 }
 
+/** "Show window": move a form that's open for you back on the screen and in front. Changes nothing on the page. */
+export async function showTakeover(db: Db, jobId: number): Promise<void> {
+  const row = db.select({ id: applyRuns.id, state: applyRuns.state }).from(applyRuns).where(and(eq(applyRuns.jobId, jobId), isNotNull(applyRuns.active))).get();
+  const session = row && row.state === 'taking_over' ? takeoverSessions.get(row.id) : undefined;
+  if (!session?.show) throw new UserError('This job has no window open for you. Use Finish & submit to open one.', 409);
+  await session.show();
+}
+
 /** "Close window" from the dashboard: closes the window; the watcher then records the outcome. */
 export async function endTakeover(db: Db, jobId: number): Promise<RunView | null> {
   const row = db.select().from(applyRuns).where(and(eq(applyRuns.jobId, jobId), isNotNull(applyRuns.active))).get();
   if (!row || (row.mode !== 'takeover' && row.state !== 'taking_over')) {
     // A background run's form kept off-screen: close it on request.
-    if (parked?.jobId === jobId) await closeParked();
+    if (parked.has(jobId)) await closeParked(jobId);
     return latestRun(db, jobId);
   }
   const close = openWindows.get(row.id);
@@ -528,6 +653,7 @@ type Filled = {
 async function fillJob(db: Db, runId: number, deps: RunDeps, page: Page, cur: Current, mode: 'background' | 'takeover'): Promise<Filled> {
   const { data: profile } = getProfile(db);
   const resume = defaultResume(db);
+  const transcript = defaultTranscriptFile(db);
   const settings = settingsOf(deps);
   const common = {
     log: (m: string) => void step(db, runId, 'info', m),
@@ -550,6 +676,7 @@ async function fillJob(db: Db, runId: number, deps: RunDeps, page: Page, cur: Cu
       job: { company: cur.job.company, title: cur.job.title },
       profile,
       resume: resume ? { path: resume.filePath, name: resume.originalName } : null,
+      transcript: transcript ? { path: transcript.filePath, name: transcript.originalName } : null,
       saved: savedAnswers(db, cur.job.company),
       llm,
       guard: mode === 'takeover' ? 'off' : deps.strictWrites ? 'strict' : 'background',
@@ -572,7 +699,12 @@ async function fillJob(db: Db, runId: number, deps: RunDeps, page: Page, cur: Cu
   const outcome = await openAndFillGreenhouse(page, cur.job.url, cur.plan.fields, {
     resumePath: resume?.filePath ?? null,
     resumeName: resume?.originalName,
-    country: profile.contact.country,
+    transcriptPath: transcript?.filePath ?? null,
+    transcriptName: transcript?.originalName,
+    // The phone's country picker: from the phone's country code (+1 is the United States), else Contact › country.
+    country: phoneCountry(profile) ?? '',
+    schoolHints: { city: profile.contact.city, state: profile.contact.state },
+    education: educationFor(profile.education),
     uploadSetupWaitMs: deps.uploadSetupWaitMs,
     blockSubmits: mode === 'background', // in a takeover window you submit
     strictWrites: deps.strictWrites,
@@ -650,7 +782,7 @@ export async function executeRun(db: Db, runId: number, deps: RunDeps): Promise<
   const site = siteName(cur.job.url);
   const mayAutoSubmit = settings.submitMode === 'auto' && site !== null && (AUTO_SUBMIT_SITES as readonly string[]).includes(site);
 
-  await closeParked();
+  await closeParked(run.jobId);
   step(db, runId, 'opening', mayAutoSubmit ? 'opening the form in a browser window (automatic submit is on)' : 'opening the form in a background browser');
   let session: PageSession | null = null;
   let keepOpen = false;
@@ -691,7 +823,7 @@ export async function executeRun(db: Db, runId: number, deps: RunDeps): Promise<
     const end: RunState = waiting ? 'needs_input' : 'ready_for_review';
     // Keep the filled form for a takeover or an approved submit (only a window that can be shown later).
     if (session.show) {
-      park(runId, run.jobId, cur.plan.inputsKey, session);
+      park(runId, run.jobId, cur.plan.inputsKey, session, outcome.fields);
       keepOpen = true;
     }
     const summary = `${outcome.fields.filter((f) => f.status === 'filled').length} filled, ${failed} failed${unverified ? `, ${unverified} unverified` : ''}${outcome.extra}${outcome.captcha ? `; CAPTCHA on page: ${outcome.captcha} (not touched)` : ''}. Not submitted.`;
@@ -728,7 +860,8 @@ export async function submitRun(db: Db, jobId: number, deps: RunDeps, opts: { au
   if (!cur) throw new UserError('Prepare the application first.', 409);
   const row = db.select().from(applyRuns).where(eq(applyRuns.jobId, jobId)).orderBy(desc(applyRuns.id)).limit(1).get();
   if (!row || row.state !== 'ready_for_review') throw new UserError('Only a form that is filled and ready for review can be submitted.', 409);
-  if (!parked || parked.runId !== row.id) throw new UserError('The filled form is no longer open. Fill it again first.', 409);
+  const p = parked.get(jobId);
+  if (!p || p.runId !== row.id) throw new UserError('The filled form is no longer open. Fill it again first.', 409);
   if (row.planInputsKey !== cur.plan.inputsKey) throw new UserError('Your answers changed since this form was filled. Fill it again first.', 409);
   const bad = row.fields.filter((f) => f.status === 'failed' || f.status === 'unverified');
   if (bad.length) throw new UserError(`These fields aren't verified: ${bad.map((f) => f.label).join(', ')}. Take over and finish them yourself.`, 409);
@@ -736,8 +869,8 @@ export async function submitRun(db: Db, jobId: number, deps: RunDeps, opts: { au
   if (!site) throw new UserError('Submitting supports Greenhouse and Lever forms only.', 409);
   const spec = SUBMIT_BUTTONS[site];
 
-  const session = parked.session;
-  parked = null;
+  const session = p.session;
+  parked.delete(jobId);
   const key = cur.plan.inputsKey;
   const who = opts.auto ? `${AUTO_PREFIX}: every check passed` : 'Approved in the dashboard';
   save(db, row.id, { active: 1, finishedAt: null });
@@ -918,12 +1051,23 @@ function removable(row: Pick<RunRow, 'state' | 'active'>): boolean {
 }
 
 async function deleteRunRow(db: Db, row: RunRow) {
-  if (parked?.runId === row.id) await closeParked();
+  if (parked.get(row.jobId)?.runId === row.id) await closeParked(row.jobId);
   openWindows.delete(row.id);
   takeoverSessions.delete(row.id);
   wipedRuns.delete(row.id);
   if (row.screenshotPath) rmSync(row.screenshotPath, { force: true });
   db.delete(applyRuns).where(eq(applyRuns.id, row.id)).run();
+}
+
+/**
+ * "Dismiss from list" (Applying › Applied): hide a finished run from the page, or show it again. Never deletes it,
+ * so a sent application still stops the app from applying to the job twice.
+ */
+export function hideRun(db: Db, jobId: number, runId: number, hidden = true): RunView {
+  const row = db.select().from(applyRuns).where(and(eq(applyRuns.id, runId), eq(applyRuns.jobId, jobId))).get();
+  if (!row) throw new UserError('That run no longer exists.', 404);
+  if (row.active !== null || ACTIVE_RUN_STATES.includes(row.state)) throw new UserError('This run is still in progress.', 409);
+  return toView(save(db, row.id, { hiddenAt: hidden ? Date.now() : null }), null);
 }
 
 /** Remove one finished run (and its screenshot and any window it kept open). Refuses sent and active runs. */
@@ -946,7 +1090,7 @@ export async function clearFinishedRuns(db: Db): Promise<number> {
   let n = 0;
   for (const row of rows) {
     if (!removable(row)) continue;
-    const kept = (row.state === 'needs_input' || row.state === 'ready_for_review') && (parked?.runId === row.id || openWindows.has(row.id));
+    const kept = (row.state === 'needs_input' || row.state === 'ready_for_review') && (parked.get(row.jobId)?.runId === row.id || openWindows.has(row.id));
     if (kept) continue;
     await deleteRunRow(db, row);
     n++;

@@ -353,3 +353,41 @@
   :root[data-theme='observe'] .swipe-card.is-observe .swipe-details { margin-top: 8px; }
   :root[data-theme='observe'] .swipe-link { min-height: 40px; }
 }
+
+/* ---------- Brief 09 Part A: observe polish ---------- */
+:root[data-theme='observe'] input:is([type='radio'], [type='checkbox']) { accent-color: var(--c-accent); }
+:root[data-theme='observe'] [data-ui='button']:disabled { opacity: 0.35; cursor: not-allowed; transform: none; box-shadow: none; }
+:root[data-theme='observe'] [data-ui='button'][data-variant='secondary']:disabled { background: transparent; border-color: rgba(255, 255, 255, 0.08); color: var(--c-text-3); }
+:root[data-theme='observe'] .status-segment { display: inline-flex; gap: 2px; padding: 3px; border-radius: 9999px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.14); }
+:root[data-theme='observe'] .status-segment button { border: 0; border-radius: 9999px; padding: 5px 12px; font-size: 12px; font-weight: 500; background: transparent; color: var(--c-text-2); transition: background-color 0.15s, color 0.15s; }
+:root[data-theme='observe'] .status-segment button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: var(--c-text-strong); }
+:root[data-theme='observe'] .status-segment button[aria-pressed='true'] { background: var(--c-accent); color: var(--c-accent-ink); font-weight: 600; }
+:root[data-theme='observe'] .import-actions {
+  border-radius: 16px 16px 0 0;
+  padding: 12px 18px;
+  border-top: 1px solid var(--c-border-strong);
+  background: rgba(12, 12, 14, 0.86);
+  -webkit-backdrop-filter: blur(12px) saturate(120%);
+  backdrop-filter: blur(12px) saturate(120%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root[data-theme='observe'] .import-actions { background: var(--c-glass-solid); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-theme='observe'] .import-actions { background: var(--c-glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+:root[data-theme='observe'] .profile-nav button { font-size: 13px; font-weight: 500; padding: 9px 14px; color: var(--c-text); }
+:root[data-theme='observe'] .profile-nav .section-complete svg { width: 15px; height: 15px; }
+:root[data-theme='observe'] .sheets-list { width: 318px; padding: 32px 24px 28px 36px; }
+:root[data-theme='observe'] .sheets-page > .flex-1 > .p-8 { padding: 32px 36px; }
+:root[data-theme='observe'] .sheet-toolbar { padding: 24px 36px 16px; }
+:root[data-theme='observe'] .sheet-scroll { margin: 16px 36px 28px; }
+:root[data-theme='observe'] .swipe-notices { top: -18px; gap: 4px; }
+:root[data-theme='observe'] .swipe-slow-down { padding: 6px 12px; font-size: 12px; }
+@media (max-width: 760px) {
+  :root[data-theme='observe'] .sheets-list { width: 100%; padding: 22px 16px; }
+  :root[data-theme='observe'] .sheets-page > .flex-1 > .p-8 { padding: 22px 16px; }
+  :root[data-theme='observe'] .sheet-toolbar { padding: 16px; }
+  :root[data-theme='observe'] .sheet-scroll { margin: 12px 16px 20px; }
+}

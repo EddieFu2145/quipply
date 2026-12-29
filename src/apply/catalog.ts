@@ -2,6 +2,7 @@ import type { AnswerValue, FieldType, FormField } from '../shared/apply';
 import type { Profile } from '../shared/profile';
 import { US_STATE_CODES, US_STATE_NAMES } from '../shared/us-states';
 import { US_STATES } from './greenhouse-fill';
+export { isTranscriptLabel } from './greenhouse-fill';
 import { normalizeQuestion, polarityOf, similarity } from './normalize';
 import { countryMeaning, degreeMeaning, eeoMeaning, orientationMeaning, transgenderMeaning, type EeoKind, type OptionKind } from './options';
 
@@ -19,12 +20,16 @@ import { countryMeaning, degreeMeaning, eeoMeaning, orientationMeaning, transgen
  */
 
 /** jobLocations: the listing's locations, so "the country you are applying in" can be answered for US jobs only. */
-export type RuleCtx = { profile: Profile; company: string; hasResume: boolean; jobLocations?: string[] };
+export type RuleCtx = { profile: Profile; company: string; hasResume: boolean; jobLocations?: string[]; hasTranscript?: boolean };
 /** A rule's answer: a value, or null with a reason the profile can't answer it. `kind` maps it onto options by meaning. */
 export type RuleAnswer = { value: AnswerValue | null; note: string; candidates?: string[]; kind?: OptionKind; meaningOf?: string };
 
-/** Where a typed answer is saved in the profile: as text, as a yes/no (tri-state), or as an EEO answer (text). */
-export type ProfileTarget = { path: string; as: 'text' | 'tri' | 'eeo' | 'date'; label: string };
+/** Where a typed answer is saved in the profile: as text, as a yes/no (tri-state), or as an EEO / structured answer. */
+export type ProfileTarget = {
+  path: string;
+  as: 'text' | 'tri' | 'eeo' | 'date' | 'monthYear' | 'degree' | 'clearance' | 'citizenship' | 'sponsorship';
+  label: string;
+};
 
 export type CanonicalQuestion = {
   /** Stable id; the old rule ids (first_name, sponsorship, ...) are kept for saved mappings and the agent. */
@@ -52,7 +57,13 @@ export type CanonicalQuestion = {
 };
 
 /** Bump when entries, patterns or thresholds change: plans recompute and cached agent mappings are dropped. */
-export const CATALOG_VERSION = 'catalog@1';
+/*
+ * catalog@2 (2026-12-01): transcript uploads (Profile › Education), the phone's country picker from the phone's
+ * country code, and desired compensation falls back to Preferences › minimum pay.
+ * catalog@3 (2026-12-01): education start/end dates, BS vs BA degree track, school/major/state option matching,
+ * citizenship derivations for F-1/CPT/H-1B/ITAR, and profile write-backs for workAuth and education.
+ */
+export const CATALOG_VERSION = 'catalog@3';
 
 export const SIM_THRESHOLD = 0.75;
 export const SIM_MARGIN = 0.15;
@@ -60,11 +71,28 @@ export const SIM_MARGIN = 0.15;
 // ---------- answer helpers ----------
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DEGREE_WORDS: Record<string, string[]> = {
   BS: ["Bachelor's", 'Bachelors', 'Bachelor', 'BS', 'B.S.', 'Undergraduate'],
   BA: ["Bachelor's", 'Bachelors', 'Bachelor', 'BA', 'B.A.', 'Undergraduate'],
   MS: ["Master's", 'Masters', 'Master', 'MS', 'M.S.', 'Graduate'],
   PhD: ['Doctorate', 'PhD', 'Ph.D.', 'Doctoral'],
+};
+
+const monthYearAnswer = (ym: string, labelPrefix: string, f: FormField, norm: string): RuleAnswer => {
+  const [y, m] = ym.split('-');
+  if (!y) return { value: null, note: `${labelPrefix} is empty in your profile` };
+  if (/year/.test(norm) || f.options.some((o) => /^\d{4}$/.test(o.label.trim()))) {
+    return { value: y, note: `${labelPrefix} year`, kind: 'year' };
+  }
+  const idx = Number(m) - 1;
+  const monthName = MONTHS[idx];
+  const monthShort = MONTHS_SHORT[idx];
+  if (/month/.test(norm) && monthName) {
+    return { value: monthName, note: `${labelPrefix} month`, candidates: [monthShort!, m!, String(Number(m))] };
+  }
+  const long = monthName ? `${monthName} ${y}` : y;
+  return { value: long, note: labelPrefix, candidates: m ? [`${m}/${y}`, y] : [y], kind: 'year' };
 };
 
 export const has = (v: string, note: string): RuleAnswer => (v.trim() ? { value: v.trim(), note } : { value: null, note: `${note} is empty in your profile` });
@@ -114,6 +142,41 @@ export function derivedCountry(p: Profile): { value: string; derived: boolean } 
   if (/^\s*\+1(?:[\s\-().]|\d)/.test(p.contact.phone)) return { value: 'United States', derived: true };
   return null;
 }
+
+/** Calling codes the phone may start with. +1 is the United States (Canada shares it; a typed Contact › country wins). */
+const CALLING_CODES: [string, string][] = [
+  ['+1', 'United States'],
+  ['+44', 'United Kingdom'],
+  ['+91', 'India'],
+  ['+86', 'China'],
+  ['+82', 'South Korea'],
+  ['+81', 'Japan'],
+  ['+49', 'Germany'],
+  ['+33', 'France'],
+  ['+52', 'Mexico'],
+  ['+55', 'Brazil'],
+  ['+61', 'Australia'],
+  ['+65', 'Singapore'],
+];
+
+/**
+ * The country for the phone's country picker ("Phone country"), by code: a typed Contact › country when the phone has
+ * no code or it agrees (+1 with Canada), else the phone's calling code (+1 is the United States), else derivedCountry.
+ */
+export function phoneCountry(p: Profile): string | null {
+  const typed = p.contact.country.trim();
+  const phone = p.contact.phone.replace(/[\s\-().]/g, '');
+  const byCode = phone.startsWith('+') ? CALLING_CODES.filter(([c]) => phone.startsWith(c)).sort((a, b) => b[0].length - a[0].length)[0] : undefined;
+  if (byCode) {
+    if (byCode[0] === '+1' && typed && /^(?:canada|ca)$/i.test(typed)) return 'Canada';
+    return byCode[1];
+  }
+  const derived = derivedCountry(p)?.value ?? null;
+  // Canonicalize "US" / "USA" so dropdown search types "United States" (react-select filters by substring).
+  if (derived && countryMeaning(derived) === 'us') return 'United States';
+  return derived;
+}
+
 
 const companyKey = (s: string) =>
   s
@@ -181,6 +244,34 @@ export const CATALOG: CanonicalQuestion[] = [
     patterns: [/^(?:upload |attach )?cover letter(?: text)?$/],
     answer: () => ({ value: null, note: 'Cover letter (write or upload); the app never writes one' }),
     needs: [],
+  },
+  {
+    id: 'transcript',
+    title: 'Transcript (upload)',
+    sensitivity: 'none',
+    types: ['file'],
+    phrasings: ['transcript', 'unofficial transcript', 'upload your transcript', 'academic transcript', 'official transcript'],
+    patterns: [/\btranscripts?\b/],
+    answer: (c) => (c.hasTranscript ? { value: 'transcript', note: 'your default transcript (Profile › Education)' } : { value: null, note: 'no transcript uploaded (Profile › Education › Transcript)' }),
+    needs: [],
+  },
+  {
+    // The phone's country picker ("Phone country", "Country code"): from the phone's calling code, by code.
+    id: 'phone_country',
+    title: 'Phone country',
+    sensitivity: 'none',
+    types: ['select', 'radio', 'text'],
+    phrasings: ['phone country', 'phone country code', 'country code', 'mobile country code'],
+    patterns: [/^(?:phone|mobile|cell)(?: number)? country(?: code)?$|^country (?:calling )?code$|^(?:phone|mobile) (?:country )?(?:dialing |calling )?code$/],
+    answer: (c, f) => {
+      const v = phoneCountry(c.profile);
+      if (!v) return { value: null, note: 'Contact › phone has no country code and Contact › country is empty' };
+      const code = CALLING_CODES.find(([, name]) => name === v)?.[0];
+      // A text box asking for the code itself gets "+1"; a dropdown gets the country, matched by meaning.
+      if (f.type === 'text' && code && /code/i.test(f.label)) return { value: code, note: 'from the country code of Contact › phone' };
+      return { value: v, note: 'from the country code of Contact › phone', kind: 'country', candidates: code ? [`${v} (${code})`, `${v} ${code}`] : [] };
+    },
+    needs: ['contact.phone'],
   },
   {
     id: 'preferred_name',
@@ -307,7 +398,7 @@ export const CATALOG: CanonicalQuestion[] = [
     answer: (c) => {
       const st = c.profile.contact.state.trim();
       const name = US_STATES[st.toUpperCase()];
-      return { ...has(st, 'Contact › state'), ...(name ? { candidates: [name] } : {}) };
+      return { ...has(st, 'Contact › state'), ...(name ? { candidates: [name] } : {}), kind: 'state' };
     },
     field: { path: 'contact.state', as: 'text', label: 'Contact › state' },
     needs: ['contact.state'],
@@ -427,6 +518,18 @@ export const CATALOG: CanonicalQuestion[] = [
     needs: ['experience'],
   },
   {
+    id: 'current_title',
+    title: 'Current or most recent job title',
+    sensitivity: 'none',
+    phrasings: ['current title', 'current job title', 'most recent job title', 'current role', 'most recent role'],
+    patterns: [/^(?:what )?(?:is )?(?:your )?(?:current|most recent|present|latest)(?: or (?:most recent|previous|last))? (?:job )?(?:title|role|position)$/],
+    answer: (c) => {
+      const cur = c.profile.experience.find((e) => e.current) ?? c.profile.experience[0];
+      return cur?.title ? { value: cur.title, note: cur.current ? 'Experience › current title' : 'Experience › most recent title' } : { value: null, note: 'no job title in your Experience' };
+    },
+    needs: ['experience'],
+  },
+  {
     id: 'previously_employed',
     title: 'Have you worked at this company before?',
     sensitivity: 'none',
@@ -495,7 +598,8 @@ export const CATALOG: CanonicalQuestion[] = [
     test: /(which )?(college|university|school)( did you attend| are you attending| name)?$|^(school|university|college)$/,
     patterns: [/^(?:which|what) (?:college|university|school)(?: or university)? (?:do |did |are )?(?:you )?(?:currently )?(?:attend|attending|go to|enrolled)/],
     notIf: [/high school|not listed|\bif your\b/],
-    answer: (c) => has(edu(c)?.school ?? '', 'Education › school'),
+    answer: (c) => ({ ...has(edu(c)?.school ?? '', 'Education › school'), kind: 'school' }),
+    field: { path: 'education.0.school', as: 'text', label: 'Education › school' },
     needs: ['education'],
   },
   {
@@ -505,13 +609,16 @@ export const CATALOG: CanonicalQuestion[] = [
     phrasings: ['degree', 'degree level', 'degree type', 'what degree are you pursuing', 'highest level of education', 'level of study'],
     test: /degree( level| type)?( are you (currently )?pursuing|.*pursuing)?|level of (education|study)/,
     notIf: [/major|field|discipline|gpa|graduat/],
-    answer: (c) => {
-      const e = edu(c);
+    answer: (c, f) => {
+      const wantsCompleted = /completed|obtained/i.test(f.label) && !/pursuing|enrolled|in progress/i.test(f.label);
+      const completed = wantsCompleted ? c.profile.education.find((ed) => ed.degreeType && ed.graduation && !isFutureGrad(ed.graduation)) : undefined;
+      const e = completed ?? edu(c);
       const d = e?.degreeType ?? '';
       const words = DEGREE_WORDS[d];
       if (!words) return { value: null, note: 'Education › degree is empty in your profile' };
-      return { value: words[0]!, note: 'Education › degree', candidates: words, kind: 'degree', meaningOf: degreeStatus(e?.graduation ?? '', words[0]!) };
+      return { value: words[0]!, note: 'Education › degree', candidates: words, kind: 'degree', meaningOf: degreeStatus(e?.graduation ?? '', d) };
     },
+    field: { path: 'education.0.degreeType', as: 'degree', label: 'Education › degree' },
     needs: ['education'],
   },
   {
@@ -521,7 +628,20 @@ export const CATALOG: CanonicalQuestion[] = [
     phrasings: ['major', 'discipline', 'field of study', 'area of study', 'program of study', 'what is your major'],
     test: /^(major|discipline|field of study|area of study|program of study)$|what is your (major|field of study)/,
     patterns: [/^(?:primary |intended )?(?:major|discipline|field of study|area of study|program of study|concentration)(?: s)?$/],
-    answer: (c) => has(edu(c)?.majors[0] ?? '', 'Education › major'),
+    answer: (c) => {
+      const majors = edu(c)?.majors ?? [];
+      return { ...has(majors[0] ?? '', 'Education › major'), candidates: majors.slice(1), kind: 'major' };
+    },
+    field: { path: 'education.0.majors.0', as: 'text', label: 'Education › major' },
+    needs: ['education'],
+  },
+  {
+    id: 'minor',
+    title: 'Minor',
+    sensitivity: 'none',
+    phrasings: ['minor', 'academic minor', 'what is your minor'],
+    patterns: [/^(?:academic |secondary )?minor(?: s)?$/],
+    answer: (c) => has(edu(c)?.minors[0] ?? '', 'Education › minor'),
     needs: ['education'],
   },
   {
@@ -530,24 +650,49 @@ export const CATALOG: CanonicalQuestion[] = [
     sensitivity: 'none',
     phrasings: ['gpa', 'cumulative gpa', 'what is your gpa', 'grade point average', 'overall gpa'],
     test: /\bgpa\b|grade point average/,
+    notIf: [/scale|out of/],
     answer: (c) => ({ ...has(edu(c)?.gpa ?? '', 'Education › GPA'), kind: 'gpa' }),
+    field: { path: 'education.0.gpa', as: 'text', label: 'Education › GPA' },
+    needs: ['education'],
+  },
+  {
+    id: 'gpa_scale',
+    title: 'GPA scale',
+    sensitivity: 'none',
+    phrasings: ['gpa scale', 'grade point average scale'],
+    patterns: [/\bgpa scale\b|^grade point average scale$/],
+    answer: (c) => has(edu(c)?.gpaScale ?? '', 'Education › GPA scale'),
+    needs: ['education'],
+  },
+  {
+    id: 'education_start',
+    title: 'Education start date',
+    sensitivity: 'none',
+    phrasings: ['start date year', 'start date month', 'education start date', 'school start date', 'college start date'],
+    patterns: [/^(?:education |school |college |university |degree )?start(?: date)? (?:year|month)$/, /^(?:education |school |college |university )start(?: date)?$/],
+    notIf: [/available|earliest|target|desired|preferred|ideal|internship|co ?op|work|employment|job|role|position|program start/],
+    answer: (c, f, norm) => {
+      const s = edu(c)?.start ?? '';
+      if (!s) return { value: null, note: 'Education › start date is empty in your profile' };
+      return monthYearAnswer(s, 'Education › start', f, norm);
+    },
+    field: { path: 'education.0.start', as: 'monthYear', label: 'Education › start' },
     needs: ['education'],
   },
   {
     id: 'graduation',
     title: 'Graduation date',
     sensitivity: 'none',
-    phrasings: ['graduation date', 'expected graduation date', 'graduation year', 'when do you graduate', 'anticipated graduation date'],
+    phrasings: ['graduation date', 'expected graduation date', 'graduation year', 'when do you graduate', 'anticipated graduation date', 'end date year', 'end date month'],
     test: /graduat/,
-    notIf: [/high school|sponsor|visa|enrolled|current student/],
+    patterns: [/^end(?: date)? (?:year|month)$/, /^(?:education |school |college |university )end(?: date)?$/],
+    notIf: [/high school|sponsor|visa|enrolled|current student|internship|co ?op|work|employment|available|availability/],
     answer: (c, f, norm) => {
       const g = edu(c)?.graduation ?? '';
       if (!g) return { value: null, note: 'Education › graduation date is empty in your profile' };
-      const [y, m] = g.split('-');
-      if (/year/.test(norm) || f.options.some((o) => /^\d{4}$/.test(o.label.trim()))) return { value: y!, note: 'Education › graduation year', kind: 'year' };
-      const long = `${MONTHS[Number(m) - 1]} ${y}`;
-      return { value: long, note: 'Education › graduation date', candidates: [`${m}/${y}`, y!], kind: 'year' };
+      return monthYearAnswer(g, 'Education › graduation', f, norm);
     },
+    field: { path: 'education.0.graduation', as: 'monthYear', label: 'Education › expected graduation' },
     needs: ['education'],
   },
   // ---- work authorization (sensitive: profile only, or your own answer) ----
@@ -558,8 +703,12 @@ export const CATALOG: CanonicalQuestion[] = [
     sensitivity: 'sensitive',
     phrasings: ['are you currently in one of these sponsored statuses', 'do you currently hold an h1b visa', 'are you currently on an h1b o1 tn or e3 visa'],
     patterns: [/sponsorship statuse?s?\b|\b(?:in|on|hold) (?:an? )?(?:h1b|o 1|tn|e3)\b.*\b(?:status|visa)/],
-    answer: () => bankOnly('Sponsored work status'),
-    needs: [],
+    answer: (c) => {
+      const s = c.profile.workAuth.citizenship;
+      if (s === 'us_citizen' || s === 'permanent_resident') return { value: 'No', note: 'Work authorization › citizenship', kind: 'yesno' };
+      return bankOnly('Sponsored work status');
+    },
+    needs: ['workAuth.citizenship'],
   },
   {
     id: 'student_visa',
@@ -568,8 +717,12 @@ export const CATALOG: CanonicalQuestion[] = [
     phrasings: ['are you currently in student f1 or trainee j1 status', 'do you have work authorization under cpt opt or stem opt', 'are you on an f1 visa'],
     patterns: [/\b(?:f1|j1)\b.*\bstatus\b|\bstatus\b.*\b(?:f1|j1)\b|\b(?:cpt|opt|stem opt)\b.*\bauthorization\b|\bauthorization under\b.*\b(?:cpt|opt)\b|\bon an? (?:f1|j1) visa\b|^on (?:an? )?(?:ead|opt|cpt|f1|j1)\b/],
     notIf: [/\b(?:require|need)\b.*\b(?:cpt|curricular)\b|sponsorship/],
-    answer: () => bankOnly('F-1 / J-1 / CPT / OPT status'),
-    needs: [],
+    answer: (c) => {
+      const s = c.profile.workAuth.citizenship;
+      if (s === 'us_citizen' || s === 'permanent_resident') return { value: 'No', note: 'Work authorization › citizenship', kind: 'yesno' };
+      return bankOnly('F-1 / J-1 / CPT / OPT status');
+    },
+    needs: ['workAuth.citizenship'],
   },
   {
     id: 'cpt_required',
@@ -577,8 +730,12 @@ export const CATALOG: CanonicalQuestion[] = [
     sensitivity: 'sensitive',
     phrasings: ['will you require cpt work authorization under an f1 visa', 'will you need cpt to work in this role', 'do you require curricular practical training'],
     patterns: [/\b(?:require|need)\b.*\b(?:cpt|curricular practical training)\b/],
-    answer: () => bankOnly('CPT authorization'),
-    needs: [],
+    answer: (c) => {
+      const s = c.profile.workAuth.citizenship;
+      if (s === 'us_citizen' || s === 'permanent_resident') return { value: 'No', note: 'Work authorization › citizenship', kind: 'yesno' };
+      return bankOnly('CPT authorization');
+    },
+    needs: ['workAuth.citizenship'],
   },
   {
     id: 'export_control',
@@ -586,8 +743,16 @@ export const CATALOG: CanonicalQuestion[] = [
     sensitivity: 'sensitive',
     phrasings: ['are you a united states person under itar', 'are you a us person as defined by export control regulations', 'are you a citizen of a sanctioned country'],
     patterns: [/\bitar\b|\bear\b.*\bexport|export (?:control|compliance|administration)|united states person|\bsanction|embargo|\b(?:cuba|iran|north korea|syria|crimea)\b/],
-    answer: () => bankOnly('Export-control status'),
-    needs: [],
+    answer: (c, _f, norm) => {
+      // Sanctioned-country citizenship questions have opposite polarity from U.S. Person ITAR questions.
+      if (/\bsanction|embargo|\b(?:cuba|iran|north korea|syria|sudan|crimea)\b/.test(norm)) {
+        return bankOnly('Export-control status');
+      }
+      const s = c.profile.workAuth.citizenship;
+      if (s === 'us_citizen' || s === 'permanent_resident') return { value: 'Yes', note: 'Work authorization › citizenship (U.S. Person under ITAR)', kind: 'yesno' };
+      return bankOnly('Export-control status');
+    },
+    needs: ['workAuth.citizenship'],
   },
   {
     // Polarity: "authorized to work without sponsorship" is yes only when you are authorized and need no sponsorship.
@@ -631,6 +796,7 @@ export const CATALOG: CanonicalQuestion[] = [
       }
       return tri(w.sponsorshipNow, 'Work authorization › sponsorship now');
     },
+    field: { path: 'workAuth.sponsorship', as: 'sponsorship', label: 'Work authorization › sponsorship' },
     needs: ['workAuth.sponsorshipNow', 'workAuth.sponsorshipFuture'],
   },
   {
@@ -663,6 +829,7 @@ export const CATALOG: CanonicalQuestion[] = [
       if (s) return { value: 'No', note: 'Work authorization › citizenship', kind: 'yesno' };
       return { value: null, note: "Work authorization › citizenship isn't answered" };
     },
+    field: { path: 'workAuth.citizenship', as: 'citizenship', label: 'Work authorization › citizenship' },
     needs: ['workAuth.citizenship'],
   },
   {
@@ -684,6 +851,7 @@ export const CATALOG: CanonicalQuestion[] = [
     ],
     notIf: [/citizen|green card|permanent resident|f1|cpt|opt\b/, FOREIGN],
     answer: (c) => tri(c.profile.workAuth.authorizedUS, 'Work authorization › authorized in the US'),
+    field: { path: 'workAuth.authorizedUS', as: 'tri', label: 'Work authorization › authorized in the US' },
     needs: ['workAuth.authorizedUS'],
   },
   {
@@ -698,18 +866,31 @@ export const CATALOG: CanonicalQuestion[] = [
     needs: ['workAuth.authorizedUS'],
   },
   {
+    id: 'clearance_level',
+    title: 'Security clearance level',
+    sensitivity: 'sensitive',
+    phrasings: ['security clearance level', 'what level of security clearance do you hold', 'clearance level'],
+    patterns: [/^(?:security )?clearance level$|\blevel of (?:security )?clearance\b/],
+    answer: (c) => {
+      if (c.profile.workAuth.clearance !== 'active') return { value: null, note: 'Work authorization › clearance is not active' };
+      return has(c.profile.workAuth.clearanceLevel, 'Work authorization › clearance level');
+    },
+    needs: ['workAuth.clearanceLevel'],
+  },
+  {
     id: 'clearance',
     title: 'Do you hold an active security clearance?',
     sensitivity: 'sensitive',
     phrasings: ['do you have an active security clearance', 'do you currently hold a security clearance', 'active security clearance'],
     patterns: [/^(?:an? )?(?:active |current )?(?:us |united states )?(?:government )?security clearance$|\b(?:have|hold|possess)\b.*\bclearance\b|\bactive (?:\w+ )?clearance\b/],
-    notIf: [/obtain|eligible|willing|able to/],
+    notIf: [/obtain|eligible|willing|able to|level/],
     answer: (c) => {
       const s = c.profile.workAuth.clearance;
       if (s === 'active') return { value: 'Yes', note: 'Work authorization › clearance', kind: 'yesno' };
       if (s === 'none') return { value: 'No', note: 'Work authorization › clearance', kind: 'yesno' };
       return { value: null, note: "Work authorization › clearance isn't answered" };
     },
+    field: { path: 'workAuth.clearance', as: 'clearance', label: 'Work authorization › clearance' },
     needs: ['workAuth.clearance'],
   },
   {
@@ -756,6 +937,7 @@ export const CATALOG: CanonicalQuestion[] = [
     phrasings: ['earliest start date', 'when can you start', 'what is your target start date', 'available start date', 'when are you available to start', 'start date'],
     test: /earliest (start|available)|when can you start|start date/,
     patterns: [/\b(?:target|desired|preferred|available|possible|earliest|ideal) start(?: date)?\b|\b(?:available|availability) to (?:start|begin)\b|^start date$|\bdate (?:are )?(?:you )?available\b|\bhow soon\b.*\b(?:start|available)\b|\btimeline for starting\b/],
+    notIf: [/^start date (?:year|month)$/, /\b(?:education|school|college|university) start/],
     answer: (c) => has(c.profile.standardAnswers.earliestStart || c.profile.standardAnswers.internshipStart, 'Standard answers › earliest start'),
     field: { path: 'standardAnswers.earliestStart', as: 'date', label: 'Standard answers › earliest start' },
     needs: ['standardAnswers.earliestStart'],
@@ -778,7 +960,13 @@ export const CATALOG: CanonicalQuestion[] = [
     phrasings: ['are you willing to relocate', 'are you open to relocation', 'would you relocate for this role'],
     patterns: [/\brelocat/],
     notIf: [/\baddress\b|assistance will not|stipend/],
-    answer: (c) => tri(c.profile.standardAnswers.relocate, 'Standard answers › relocate'),
+    answer: (c) => {
+      const sa = c.profile.standardAnswers.relocate;
+      if (sa) return tri(sa, 'Standard answers › relocate');
+      const pref = c.profile.preferences.relocate;
+      if (pref === 'yes' || pref === 'no') return tri(pref, 'Preferences › relocate');
+      return tri('', 'Standard answers › relocate');
+    },
     field: { path: 'standardAnswers.relocate', as: 'tri', label: 'Standard answers › relocate' },
     needs: ['standardAnswers.relocate'],
   },
@@ -811,7 +999,11 @@ export const CATALOG: CanonicalQuestion[] = [
     types: ['text', 'textarea'],
     phrasings: ['desired compensation', 'what are your salary expectations', 'what is your base pay expectation', 'expected salary', 'desired hourly rate'],
     patterns: [/\b(?:salary|compensation|pay|wage|hourly rate|rate) (?:expectations?|requirements?|range)\b|\b(?:desired|expected|target) (?:salary|compensation|pay|hourly rate|wage)\b|\bexpected (?:base )?pay\b|\b(?:wage|salary|pay|compensation)\b.*\b(?:seeking|looking for)\b/],
-    answer: (c) => has(c.profile.standardAnswers.desiredCompensation, 'Standard answers › desired compensation'),
+    // Your standard answer, else Preferences › minimum pay. Never inferred: with neither, it waits for you.
+    answer: (c) =>
+      c.profile.standardAnswers.desiredCompensation.trim()
+        ? has(c.profile.standardAnswers.desiredCompensation, 'Standard answers › desired compensation')
+        : has(c.profile.preferences.minPay, 'Preferences › minimum pay'),
     field: { path: 'standardAnswers.desiredCompensation', as: 'text', label: 'Standard answers › desired compensation' },
     needs: ['standardAnswers.desiredCompensation'],
   },
@@ -925,12 +1117,16 @@ export const CATALOG: CanonicalQuestion[] = [
   },
 ];
 
+function isFutureGrad(graduation: string): boolean {
+  if (!graduation) return false;
+  const [y, m] = graduation.split('-').map(Number);
+  return new Date(y!, (m ?? 6) - 1, 28).getTime() >= Date.now();
+}
+
 /** Your degree with its status (in progress when graduation is in the future, completed when past), for options. */
 function degreeStatus(graduation: string, value: string): string {
   if (!graduation || !degreeMeaning(value)) return value;
-  const [y, m] = graduation.split('-').map(Number);
-  const future = new Date(y!, (m ?? 6) - 1, 28).getTime() >= Date.now();
-  return `${value} (${future ? 'in progress' : 'completed'})`;
+  return `${value} (${isFutureGrad(graduation) ? 'in progress' : 'completed'})`;
 }
 
 export const CATALOG_BY_ID = new Map(CATALOG.map((e) => [e.id, e]));
@@ -941,8 +1137,14 @@ export type CatalogMatch = { entry: CanonicalQuestion; tier: 1 | 2 | 3; score?: 
 
 type Compiled = { entry: CanonicalQuestion; mustHave?: string[]; phrasings: { norm: string; tokens: Set<string> }[] };
 const COMPILED: Compiled[] = CATALOG.map((entry) => ({ entry, mustHave: entry.mustHave, phrasings: entry.phrasings.map((p) => normalizeQuestion(p)) }));
-const EXACT = new Map<string, CanonicalQuestion>();
-for (const c of COMPILED) for (const p of c.phrasings) if (!EXACT.has(p.norm)) EXACT.set(p.norm, c.entry);
+const EXACT = new Map<string, CanonicalQuestion[]>();
+for (const c of COMPILED) {
+  for (const p of c.phrasings) {
+    const list = EXACT.get(p.norm);
+    if (list) list.push(c.entry);
+    else EXACT.set(p.norm, [c.entry]);
+  }
+}
 
 const typeOk = (e: CanonicalQuestion, t: FieldType) => !e.types || e.types.includes(t);
 const excluded = (e: CanonicalQuestion, v1: string, v2: string) => (e.notIf ?? []).some((re) => re.test(v1) || re.test(v2));
@@ -965,8 +1167,8 @@ export function matchCatalog(v1norm: string, type: FieldType): CatalogMatch | nu
 function computeMatch(v1: string, type: FieldType): CatalogMatch | null {
   const q = normalizeQuestion(v1);
   // 1. exact canonical phrasing
-  const exact = EXACT.get(q.norm);
-  if (exact && typeOk(exact, type) && !excluded(exact, v1, q.norm)) return { entry: exact, tier: 1 };
+  const exact = EXACT.get(q.norm)?.find((e) => typeOk(e, type) && !excluded(e, v1, q.norm));
+  if (exact) return { entry: exact, tier: 1 };
   // 2. regex families, in order
   for (const e of CATALOG) {
     if (!typeOk(e, type) || excluded(e, v1, q.norm)) continue;

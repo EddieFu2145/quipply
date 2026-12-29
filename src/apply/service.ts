@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { and, count, desc, eq, inArray, max } from 'drizzle-orm';
 import type { Db } from '../db/client';
-import { applicationForms, applicationPlans, applyAnswers, applyQuestions, applyRuns, jobs, resumes } from '../db/schema';
+import { applicationForms, applicationPlans, applyAnswers, applyQuestions, applyRuns, jobs, resumes, transcripts } from '../db/schema';
 import { applyContextAnswers, applyDismissals } from '../db/schema';
 import { ACTIVE_RUN_STATES, type AnswerValue, type ApplicationView, type FieldStatus, type FormField, type OpenQuestion, type PlannedField, type RunState } from '../shared/apply';
-import type { Profile } from '../shared/profile';
+import { Education, type Profile } from '../shared/profile';
 import { DescribeError } from '../jobs/describe/errors';
 import { getProfile, writeProfile } from '../profile/service';
 import { UserError } from '../profile/resumes';
@@ -15,7 +15,7 @@ import { contextEligible, type ContextItem } from './context';
 import { contextKey } from './context-key';
 import { readApplicationForm } from './forms';
 import { normalizeQuestion, similarity, polarityOf } from './normalize';
-import { yesNoMeaning } from './options';
+import { degreeMeaning, yesNoMeaning } from './options';
 
 /**
  * Bump when the answer ladder changes, so every stored plan is recomputed (locally, no network).
@@ -49,6 +49,10 @@ function hasDefaultResume(db: Db): boolean {
   return Boolean(db.select({ id: resumes.id }).from(resumes).where(eq(resumes.isDefault, true)).get());
 }
 
+function hasDefaultTranscript(db: Db): boolean {
+  return Boolean(db.select({ id: transcripts.id }).from(transcripts).where(eq(transcripts.isDefault, true)).get());
+}
+
 /** Record each field's question once per form version, and return label → question id. */
 function upsertQuestions(db: Db, fields: FormField[], company: string, countSeen: boolean): Map<string, number> {
   const ids = new Map<string, number>();
@@ -56,13 +60,23 @@ function upsertQuestions(db: Db, fields: FormField[], company: string, countSeen
     const norm = normalizeLabel(f.label, company);
     if (ids.has(norm)) continue;
     const existing = db.select().from(applyQuestions).where(eq(applyQuestions.normalizedLabel, norm)).get();
+    const flags = fieldFlags(f, company);
     if (existing) {
-      if (countSeen) db.update(applyQuestions).set({ seenCount: existing.seenCount + 1, options: f.options.length ? f.options : existing.options }).where(eq(applyQuestions.id, existing.id)).run();
+      const tighten = (flags.sensitive && !existing.sensitive) || (flags.attestation && !existing.attestation);
+      if (countSeen || tighten) {
+        db.update(applyQuestions)
+          .set({
+            ...(countSeen ? { seenCount: existing.seenCount + 1, options: f.options.length ? f.options : existing.options } : {}),
+            ...(tighten ? { sensitive: existing.sensitive || flags.sensitive, attestation: existing.attestation || flags.attestation } : {}),
+          })
+          .where(eq(applyQuestions.id, existing.id))
+          .run();
+      }
       ids.set(norm, existing.id);
     } else {
       const row = db
         .insert(applyQuestions)
-        .values({ normalizedLabel: norm, label: f.label, fieldType: f.type, options: f.options, ...fieldFlags(f, company), seenCount: 1 })
+        .values({ normalizedLabel: norm, label: f.label, fieldType: f.type, options: f.options, ...flags, seenCount: 1 })
         .returning({ id: applyQuestions.id })
         .get();
       ids.set(norm, row.id);
@@ -77,15 +91,19 @@ function contextStamp(db: Db): string {
   return `${row?.n ?? 0}:${row?.last ?? 0}`;
 }
 
-function inputsKey(db: Db, form: FormRow, profileVersion: number, resume: boolean, profile: Profile) {
+function inputsKey(db: Db, form: FormRow, job: JobRow, profileVersion: number, resume: boolean, profile: Profile) {
   // Application answers change without a profile version bump (they don't affect matching), so they're hashed in.
   const bank = createHash('sha256').update(JSON.stringify(profile.answerBank)).digest('hex').slice(0, 12);
-  return createHash('sha256').update([PLANNER_VERSION, form.hash, profileVersion, answersStamp(db), resume, bank, contextStamp(db)].join('|')).digest('hex').slice(0, 16);
+  return createHash('sha256')
+    .update([PLANNER_VERSION, form.hash, job.company, JSON.stringify(job.locations), profileVersion, answersStamp(db), resume, bank, contextStamp(db), hasDefaultTranscript(db)].join('|'))
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /** The AI-chosen answers you asked for, for this form's questions (by normalized question + its exact options). */
 function contextChoices(db: Db, fields: FormField[], company: string): Map<string, ContextChoice> {
-  const keys = fields.filter((f) => f.options.length > 0).map((f) => contextKey(normalizeLabel(f.label, company), f.options));
+  // Options fields, and short text fields (an AI answer from your facts, brief 10).
+  const keys = fields.filter((f) => f.options.length > 0 || f.type === 'text' || f.type === 'textarea').map((f) => contextKey(normalizeLabel(f.label, company), f.options));
   if (keys.length === 0) return new Map();
   const rows = db.select().from(applyContextAnswers).where(inArray(applyContextAnswers.contextKey, keys)).all();
   return new Map(rows.map((r) => [r.contextKey, { option: r.option, reason: r.reason, notAFit: r.notAFit }]));
@@ -98,13 +116,14 @@ function computePlan(db: Db, job: JobRow, form: FormRow): { fields: PlannedField
   const memoryRows = db.select().from(applyAnswers).where(inArray(applyAnswers.questionId, [...ids.values()])).all();
   const memory = new Map(memoryRows.map((r) => [r.questionId, r.value]));
   const hasResume = hasDefaultResume(db);
+  const hasTranscript = hasDefaultTranscript(db);
   const context = contextChoices(db, form.fields, job.company);
 
   const planned: PlannedField[] = form.fields.map((f) => {
     const norm = normalizeLabel(f.label, job.company);
     const questionId = ids.get(norm)!;
-    const choice = f.options.length ? (context.get(contextKey(norm, f.options)) ?? null) : null;
-    const a = answerField(f, { profile, company: job.company, hasResume, memory: memory.get(questionId) ?? null, context: choice, jobLocations: job.locations });
+    const choice = context.get(contextKey(norm, f.options)) ?? null;
+    const a = answerField(f, { profile, company: job.company, hasResume, hasTranscript, memory: memory.get(questionId) ?? null, context: choice, jobLocations: job.locations });
     return { ...f, questionId, ...a };
   });
   // A paste-your-resume box is only needed when the file upload next to it can't be filled.
@@ -127,7 +146,7 @@ function computePlan(db: Db, job: JobRow, form: FormRow): { fields: PlannedField
  */
 function refreshPlan(db: Db, job: JobRow, form: FormRow): typeof applicationPlans.$inferSelect {
   const { version, data } = getProfile(db);
-  const key = inputsKey(db, form, version, hasDefaultResume(db), data);
+  const key = inputsKey(db, form, job, version, hasDefaultResume(db), data);
   const stored = db.select().from(applicationPlans).where(eq(applicationPlans.jobId, job.id)).get();
   if (stored && stored.inputsKey === key) return stored;
   const plan = computePlan(db, job, form);
@@ -220,19 +239,68 @@ export function savedAnswers(db: Db, company: string): SavedAnswers {
     .from(applyAnswers)
     .innerJoin(applyQuestions, eq(applyQuestions.id, applyAnswers.questionId))
     .all();
+  const profile = getProfile(db).data;
   const byNorm = new Map(rows.map((r) => [r.norm, r.value]));
-  const byId = new Map(rows.map((r) => [r.id, r.value]));
+  const byId = new Map<number, AnswerValue>(rows.map((r) => [r.id, r.value]));
+  const catalog = rows.filter((r) => !r.sensitive && !r.attestation).slice(0, 150).map((r) => ({ id: r.id, question: r.label }));
+  // Include Application answers (profile.answerBank) so answers saved from the UI are visible to the apply agent.
+  profile.answerBank.forEach((b, i) => {
+    if (b.sensitive) return;
+    const synthId = -(i + 1);
+    byId.set(synthId, b.answer);
+    if (catalog.length < 200) catalog.push({ id: synthId, question: b.question });
+  });
   return {
-    forLabel: (label) => byNorm.get(normalizeLabel(label, company)) ?? null,
+    forLabel: (label) => {
+      const norm = normalizeLabel(label, company);
+      const exact = byNorm.get(norm);
+      if (exact !== undefined) return exact;
+      const sensitive = fieldFlags({ label, options: [], section: 'main' }, company).sensitive;
+      return findBankEntry(profile, norm, null, sensitive)?.entry.answer ?? null;
+    },
     byId: (id) => byId.get(id) ?? null,
-    catalog: rows.filter((r) => !r.sensitive && !r.attestation).slice(0, 200).map((r) => ({ id: r.id, question: r.label })),
+    catalog,
   };
 }
 
 // ---------- your answers: saved to the profile, once per unique question ----------
 
-/** Set one profile path ("contact.city") on a copy of the profile. Two levels only, both known to the catalog. */
-function setPath(p: Profile, path: string, value: string): Profile {
+const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const MONTH_ABBR = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+function toMonthYear(raw: string): string | null {
+  const v = raw.trim();
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(v)) return v;
+  const slash = /^(0?[1-9]|1[0-2])\/(\d{4})$/.exec(v);
+  if (slash) return `${slash[2]}-${slash[1]!.padStart(2, '0')}`;
+  const named = /^([a-z]+)\s+(\d{4})$/i.exec(v);
+  if (named) {
+    const m = named[1]!.toLowerCase();
+    const idx = MONTH_NAMES.indexOf(m) >= 0 ? MONTH_NAMES.indexOf(m) : MONTH_ABBR.indexOf(m);
+    if (idx >= 0) return `${named[2]}-${String(idx + 1).padStart(2, '0')}`;
+  }
+  return null;
+}
+
+/** Set one profile path ("contact.city" or "education.0.school") on a copy of the profile. */
+function setPath(p: Profile, path: string, value: string, normalizedLabel = ''): Profile {
+  if (path === 'workAuth.sponsorship') {
+    const future = /future/.test(normalizedLabel);
+    if (value === 'no') {
+      return { ...p, workAuth: { ...p.workAuth, sponsorshipNow: 'no', ...(future ? { sponsorshipFuture: 'no' } : {}) } };
+    }
+    if (future) return { ...p, workAuth: { ...p.workAuth, sponsorshipFuture: 'yes' } };
+    return { ...p, workAuth: { ...p.workAuth, sponsorshipNow: 'yes' } };
+  }
+  if (path.startsWith('education.0.')) {
+    const field = path.slice('education.0.'.length);
+    const list = p.education.length ? [...p.education] : [Education.parse({})];
+    const first = { ...list[0]! };
+    if (field === 'majors.0') first.majors = [value, ...first.majors.slice(1)];
+    else (first as Record<string, unknown>)[field] = value;
+    list[0] = first;
+    return { ...p, education: list };
+  }
   const [section, key] = path.split('.') as [keyof Profile, string];
   const sec = p[section] as unknown as Record<string, unknown>;
   return { ...p, [section]: { ...sec, [key]: value } };
@@ -240,23 +308,46 @@ function setPath(p: Profile, path: string, value: string): Profile {
 
 /** Your typed answer as a profile value, or null when it doesn't fit the field (then it goes to Application answers). */
 function profileValue(target: ProfileTarget, value: AnswerValue): string | null {
-  const v = Array.isArray(value) ? value.join(', ') : value;
+  const v = (Array.isArray(value) ? value.join(', ') : value).trim();
+  if (!v) return null;
   switch (target.as) {
     case 'tri': {
       const m = yesNoMeaning(v);
       return m === 'yes' || m === 'no' ? m : null;
     }
+    case 'clearance': {
+      const m = yesNoMeaning(v);
+      return m === 'yes' ? 'active' : m === 'no' ? 'none' : null;
+    }
+    case 'citizenship': {
+      const m = yesNoMeaning(v);
+      return m === 'yes' ? 'us_citizen' : null;
+    }
+    case 'sponsorship': {
+      const m = yesNoMeaning(v);
+      return m === 'yes' || m === 'no' ? m : null;
+    }
+    case 'degree': {
+      const d = degreeMeaning(v);
+      if (!d) return null;
+      if (d.level === 'doctorate') return 'PhD';
+      if (d.level === 'master' || d.level === 'mba') return 'MS';
+      if (d.level === 'bachelor') return d.track === 'arts' ? 'BA' : 'BS';
+      return null;
+    }
+    case 'monthYear':
+      return toMonthYear(v);
     case 'date':
-      return /^\d{4}-\d{2}-\d{2}$/.test(v.trim()) ? v.trim() : null;
+      return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null;
     default:
-      return v.trim() || null;
+      return v;
   }
 }
 
 /**
  * Save your answer to one question, in the profile: the profile field the catalog maps it to (Contact › city,
- * Standard answers › relocate, an EEO answer), otherwise Profile › Application answers, keyed by the unique question
- * so every wording of it uses the answer. An empty value removes it. Plans pick it up on their next read.
+ * Standard answers › relocate, Work authorization, Education, an EEO answer), otherwise Profile › Application answers,
+ * keyed by the unique question so every wording of it uses the answer. An empty value removes it. Plans pick it up on their next read.
  */
 export function saveAnswer(db: Db, questionId: number, value: AnswerValue, wordings: string[] = []): { removed: boolean; savedTo?: string } {
   const q = db.select().from(applyQuestions).where(eq(applyQuestions.id, questionId)).get();
@@ -277,7 +368,7 @@ export function saveAnswer(db: Db, questionId: number, value: AnswerValue, wordi
   const target = match?.entry.field;
   const asProfile = target ? profileValue(target, clean) : null;
   if (target && asProfile !== null) {
-    writeProfile(db, setPath(profile, target.path, asProfile));
+    writeProfile(db, setPath(profile, target.path, asProfile, q.normalizedLabel));
     return { removed: false, savedTo: target.label };
   }
   const labels = [q.normalizedLabel, ...wordings.map((w) => w.trim()).filter(Boolean)];
@@ -351,8 +442,6 @@ export function dismissQuestion(db: Db, key: string, opts: { jobId?: number; und
   return { ok: true };
 }
 
-const OPTION_TYPES = new Set(['select', 'multiselect', 'radio', 'checkbox']);
-
 /**
  * Unique questions waiting for you across the jobs in play, most-asked first. Wordings of one question are one row:
  * by catalog id, by Application answers entry, or (questions neither knows) by close similarity of the wording.
@@ -412,8 +501,8 @@ export function openQuestions(db: Db): OpenQuestion[] {
   return [...groups.values()]
     .map(({ tokens: _tokens, wordSet: _wordSet, ...q }) => ({
       ...q,
-      // Suggest (contextual answers): non-sensitive questions with options.
-      canSuggest: !q.sensitive && OPTION_TYPES.has(q.type) && q.options.length > 0,
+      // Suggest (AI answers): the questions contextEligible allows (non-sensitive, with options or short text).
+      canSuggest: contextEligible({ ...q, status: 'needs_input', source: 'none', ...(q.key && CATALOG_BY_ID.has(q.key) ? { canonicalId: q.key } : {}) }),
       // Dismissed everywhere, or for every job that asks it.
       dismissed: Boolean(q.dismissed) || q.jobs.every((j) => j.dismissed),
     }))
@@ -422,11 +511,16 @@ export function openQuestions(db: Db): OpenQuestion[] {
 
 // ---------- contextual (AI-chosen) answers: what may be asked ----------
 
-/** The questions on this job's form a contextual answer may cover (non-sensitive, with options, unanswered). Local. */
-export function contextItemsForJob(db: Db, jobId: number): ContextItem[] {
+/**
+ * The questions on this job's form an AI answer may cover (non-sensitive, unanswered; see contextEligible). Local.
+ * `openOnly`: only questions still waiting for you (Finish & submit doesn't ask again about AI answers it has).
+ */
+export function contextItemsForJob(db: Db, jobId: number, opts: { openOnly?: boolean } = {}): ContextItem[] {
   const cur = currentPlan(db, jobId);
   if (!cur) return [];
-  return cur.plan.fields.filter(contextEligible).map((f) => ({ ref: f.key, label: f.label, norm: normalizeLabel(f.label, cur.job.company), options: f.options }));
+  return cur.plan.fields
+    .filter((f) => contextEligible(f) && (!opts.openOnly || f.status === 'needs_input'))
+    .map((f) => ({ ref: f.key, label: f.label, norm: normalizeLabel(f.label, cur.job.company), options: f.options, type: f.type, canonicalId: f.canonicalId }));
 }
 
 /** The same across every job in play, optionally only for some unique questions (Applying › Needs your answers). */
@@ -435,6 +529,6 @@ export function contextItemsInPlay(db: Db, keys?: string[]): ContextItem[] {
   return plansInPlay(db).flatMap(({ job, plan }) =>
     plan.fields
       .filter((f) => contextEligible(f) && (!want || (f.groupKey !== undefined && want.has(f.groupKey))))
-      .map((f) => ({ ref: f.key, label: f.label, norm: normalizeLabel(f.label, job.company), options: f.options })),
+      .map((f) => ({ ref: f.key, label: f.label, norm: normalizeLabel(f.label, job.company), options: f.options, type: f.type, canonicalId: f.canonicalId })),
   );
 }

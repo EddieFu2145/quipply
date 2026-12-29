@@ -4,6 +4,8 @@ dist/
 
 # Local data: SQLite file, uploaded resumes, settings (personal data, never commit)
 data/
+data-demo/
+data-demo-*/
 
 # Secrets
 .env

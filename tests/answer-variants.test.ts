@@ -175,3 +175,69 @@ describe('Application answers (the question bank)', () => {
     expect(normalizeQuestion('Please select your gender (optional)*').norm).toBe('gender');
   });
 });
+
+describe('repeat question fixes: education, option matching, citizenship, normalization', () => {
+  it('answers education start/end date fields without colliding with job start dates', () => {
+    const p = fakeProfile(); // start: '2023-09', graduation: '2027-05'
+    expect(answerField(field({ label: 'Start date year', type: 'text', options: [] }), ctx(p))).toMatchObject({ value: '2023', canonicalId: 'education_start' });
+    expect(answerField(field({ label: 'Start date month', options: opts('August', 'September', 'October') }), ctx(p))).toMatchObject({ value: 'September', canonicalId: 'education_start' });
+    expect(answerField(field({ label: 'End date year', options: opts('2026', '2027', '2028') }), ctx(p))).toMatchObject({ value: '2027', canonicalId: 'graduation' });
+    expect(answerField(field({ label: 'End date month', options: opts('May', 'June') }), ctx(p))).toMatchObject({ value: 'May', canonicalId: 'graduation' });
+    expect(answerField(field({ label: 'Earliest start date', type: 'text', options: [] }), ctx(p))).toMatchObject({ status: 'needs_input', canonicalId: 'earliest_start' });
+  });
+
+  it('disambiguates multi-campus schools, BS vs BA degrees, majors, and formatted states', () => {
+    const p = fakeProfile(); // Example State University, BS, Computer Science, city: Springfield, state: XX
+    expect(
+      answerField(
+        field({ label: 'School', options: opts('Example State University - Springfield', 'Example State University - Shelbyville', 'Other') }),
+        ctx(p),
+      ).value,
+    ).toBe('Example State University - Springfield');
+    expect(
+      answerField(
+        field({ label: 'School', options: opts('Example State University (XX)', 'Example State University - Shelbyville (XX)') }),
+        ctx(p),
+      ).value,
+    ).toBe('Example State University (XX)');
+    // Without a city or state tie-breaker, never guess between multiple campuses.
+    const noHints = fakeProfile({ contact: { ...p.contact, city: '', state: '' } });
+    expect(
+      answerField(
+        field({ label: 'School', options: opts('Example State University - Alpha', 'Example State University - Beta') }),
+        ctx(noHints),
+      ).status,
+    ).toBe('needs_input');
+
+    // BS vs BA track disambiguation
+    expect(answerField(field({ label: 'Degree', options: opts('Bachelor of Arts', 'Bachelor of Science', 'Master of Science') }), ctx(p)).value).toBe('Bachelor of Science');
+    const baProfile = fakeProfile({ education: [{ ...p.education[0]!, degreeType: 'BA' }] });
+    expect(answerField(field({ label: 'Degree', options: opts('Bachelor of Arts', 'Bachelor of Science') }), ctx(baProfile)).value).toBe('Bachelor of Arts');
+
+    // Discipline / Major aliases & exact-first preference
+    expect(answerField(field({ label: 'Discipline', options: opts('Computer & Information Sciences', 'Electrical Engineering') }), ctx(p)).value).toBe('Computer & Information Sciences');
+    expect(answerField(field({ label: 'Discipline', options: opts('Computer Science', 'Computer Science and Engineering') }), ctx(p)).value).toBe('Computer Science');
+
+    // State formatting
+    const txProfile = fakeProfile({ contact: { ...p.contact, state: 'TX' } });
+    expect(answerField(field({ label: 'State', options: opts('CA - California', 'TX - Texas') }), ctx(txProfile)).value).toBe('TX - Texas');
+  });
+
+  it('answers F-1/CPT/H-1B/ITAR automatically for US citizens and permanent residents, never sanctioned-country', () => {
+    const citizen = fakeProfile({ workAuth: { authorizedUS: 'yes', sponsorshipNow: 'no', sponsorshipFuture: 'no', citizenship: 'us_citizen', clearance: 'none', clearanceLevel: '' } });
+    expect(answerField(field({ label: 'Are you currently in student (F-1) or Trainee (J1) status and/or have work authorization under CPT, OPT or STEM OPT?' }), ctx(citizen)).value).toBe('No');
+    expect(answerField(field({ label: 'Will you require CPT (F-1) work authorization under an F-1 visa to work in this role?' }), ctx(citizen)).value).toBe('No');
+    expect(answerField(field({ label: 'Are you currently in one of these sponsored statuses: O-1, TN, H1B1, H1B, E3?' }), ctx(citizen)).value).toBe('No');
+    expect(answerField(field({ label: 'Are you a US Person under ITAR (22 CFR §120.15)?' }), ctx(citizen)).value).toBe('Yes');
+    // Sanctioned-country questions stay bankOnly (never falsely answered Yes).
+    expect(answerField(field({ label: 'Are you a national, citizen, or permanent resident of Cuba, Iran, North Korea, Sudan, Syria, or Crimea?' }), ctx(citizen)).status).toBe('needs_input');
+  });
+
+  it('replaces short company names at word boundaries only, and preserves "in US"', () => {
+    expect(normalizeLabel('Please provide your email at EA?', 'EA')).toBe('please provide your email at {company}');
+    const q = normalizeQuestion('Please provide your email at EA?', 'EA');
+    expect(q.norm).toBe('email at {company}');
+    expect(q.tokens).toEqual(new Set(['email', '{company}']));
+    expect(normalizeQuestion('Are you authorized to work in US?').norm).toBe('authorized to work in united states');
+  });
+});

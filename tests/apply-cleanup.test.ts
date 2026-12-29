@@ -38,6 +38,19 @@ describe('old runs', () => {
     expect(groups[1]!.earlier).toHaveLength(0);
   });
 
+  it('excluding the active job id prevents an older run of that job from appearing in Recent runs', () => {
+    const { db, job, run } = seed();
+    const atoms = job('Atoms');
+    const dept = job('Dept');
+    run(atoms, 'needs_input');
+    const active = run(atoms, 'taking_over', { mode: 'takeover', active: 1 });
+    run(dept, 'needs_input');
+    const all = recentRuns(db, 100);
+    const activeRun = all.find((r) => r.id === active)!;
+    const groups = groupRunsByJob(all.filter((r) => r.jobId !== activeRun.jobId));
+    expect(groups.map((g) => g.latest.jobId)).toEqual([dept]);
+  });
+
   it('removes a finished run and its screenshot, but never a sent or active one', async () => {
     const { db, job, run } = seed();
     const j = job('Atoms');

@@ -13,6 +13,7 @@ import { guardWrites, submitAttempt, type WriteGuard } from '../browser/write-gu
 import { fieldKind, type Human } from '../browser/human';
 import { parseLeverUrl } from '../jobs/describe/fetchers';
 import { answerField, fieldFlags, findRule, fitToField, normalizeLabel, PROFILE_RULES } from './answers';
+import { isTranscriptLabel } from './greenhouse-fill';
 import { detectCaptcha, US_STATES } from './greenhouse-fill';
 import { fieldLocator, formSnapshot, readPageForm } from './page-form';
 import { mappingKey, readMappings, storeMapping, type CachedMapping } from './mapping-cache';
@@ -75,10 +76,14 @@ const RULE_MEANING: Record<string, string> = {
   github: 'GitHub profile URL',
   portfolio: 'personal website or portfolio URL',
   current_company: 'current employer',
+  current_title: 'current or most recent job title',
   school: 'college or university attended now',
   degree: 'degree being studied for (e.g. Bachelor of Science)',
   major: 'major / field of study',
+  minor: 'academic minor',
   gpa: 'GPA as a number',
+  gpa_scale: 'GPA scale (e.g. 4.0)',
+  education_start: 'college or university start date (month and year)',
   graduation: 'expected graduation date (month and year)',
   earliest_start: 'earliest start date',
   heard_about: 'how the applicant heard about the job',
@@ -101,6 +106,9 @@ const RULE_MEANING: Record<string, string> = {
  */
 const NOT_OFFERED = new Set([
   'resume',
+  // Dec 1: answered by code only (a file, and the phone's calling code).
+  'transcript',
+  'phone_country',
   'over18',
   'authorized_without_sponsorship',
   'sponsorship',
@@ -120,6 +128,7 @@ const NOT_OFFERED = new Set([
   'citizen_or_permanent_resident',
   'authorized_job_country',
   'clearance',
+  'clearance_level',
   'transgender',
   'sexual_orientation',
   'lgbtq',
@@ -144,6 +153,8 @@ export type AgentOptions = {
   profile: Profile;
   /** The file and the name the company sees. */
   resume: { path: string; name: string } | null;
+  /** Your default transcript (Profile › Education), for a file field whose label mentions a transcript. */
+  transcript?: { path: string; name: string } | null;
   saved: SavedAnswers;
   /** null: no model; questions the rules don't know wait for you. */
   llm: AgentLlm | null;
@@ -186,7 +197,7 @@ export function agentFormUrl(jobUrl: string): string | null {
 type Planned = { field: FormField; value: AnswerValue | null; status: FieldStatus; source: FieldResult['source']; note: string; sensitive: boolean; attestation?: boolean; aiChosen?: boolean };
 
 function plainLadder(f: FormField, o: AgentOptions): Planned & { askModel: boolean } {
-  const a = answerField(f, { profile: o.profile, company: o.job.company, hasResume: Boolean(o.resume), memory: o.saved.forLabel(f.label) });
+  const a = answerField(f, { profile: o.profile, company: o.job.company, hasResume: Boolean(o.resume), hasTranscript: Boolean(o.transcript), memory: o.saved.forLabel(f.label) });
   const norm = normalizeLabel(f.label, o.job.company);
   const askModel =
     a.status !== 'answered' &&
@@ -203,7 +214,7 @@ function plainLadder(f: FormField, o: AgentOptions): Planned & { askModel: boole
 const OPTION_TYPES = new Set(['select', 'multiselect', 'radio', 'checkbox']);
 
 /** Turn the model's answer for one field into a value, or a reason it waits for you. Pure: code decides. */
-export function resolveMapping(f: FormField, m: AgentMapping['fields'][number] | undefined, o: Pick<AgentOptions, 'profile' | 'job' | 'resume' | 'saved'>): Planned {
+export function resolveMapping(f: FormField, m: AgentMapping['fields'][number] | undefined, o: Pick<AgentOptions, 'profile' | 'job' | 'resume' | 'saved'> & { transcript?: AgentOptions['transcript'] }): Planned {
   const norm = normalizeLabel(f.label, o.job.company);
   const wait = (note: string): Planned => ({ field: f, value: null, status: f.required ? 'needs_input' : 'blank', source: 'none', note, sensitive: false });
   if (!m) return wait('the agent gave no answer for this field');
@@ -217,9 +228,9 @@ export function resolveMapping(f: FormField, m: AgentMapping['fields'][number] |
     const rule = PROFILE_RULES.find((r) => r.id === m.profileKey);
     if (!rule || !RULE_MEANING[rule.id]) return wait(`the agent named an unknown profile field "${m.profileKey ?? ''}"`);
     if (rule.types && !rule.types.includes(f.type)) return wait(`profile field "${rule.id}" doesn't fit a ${f.type} field`);
-    const r = rule.answer({ profile: o.profile, company: o.job.company, hasResume: Boolean(o.resume) }, f, norm);
+    const r = rule.answer({ profile: o.profile, company: o.job.company, hasResume: Boolean(o.resume), hasTranscript: Boolean(o.transcript) }, f, norm);
     if (r.value === null) return wait(r.note);
-    const fit = fitToField(r.value, f, r.candidates);
+    const fit = fitToField(r.value, f, r.candidates, r.kind, r.meaningOf, { schoolHints: { city: o.profile.contact.city, state: o.profile.contact.state } });
     if (fit.value === null) return wait(`${r.note}: ${fit.note ?? 'no option fits'}`);
     return { field: f, value: fit.value, status: 'answered', source: 'agent', note: `from ${r.note} (matched by the agent: ${why})`, sensitive: false };
   }
@@ -328,7 +339,9 @@ async function fillOne(page: Page, p: Planned, o: AgentOptions, guard: WriteGuar
   const waitMs = o.waitMs ?? 4000;
 
   if (f.type === 'file') {
-    if (!o.resume) return { ok: false, readBack: null, note: 'no resume file' };
+    // A transcript field gets your transcript; every other file field your resume.
+    const file = isTranscriptLabel(f.label) ? (o.transcript ?? null) : o.resume;
+    if (!file) return { ok: false, readBack: null, note: isTranscriptLabel(f.label) ? 'no transcript file' : 'no resume file' };
     // Attaching uploads the file on most sites, and Lever then fills fields from it: wait for that to finish
     // before filling anything else, so your answers aren't overwritten.
     const pending: Promise<unknown>[] = [];
@@ -344,7 +357,7 @@ async function fillOne(page: Page, p: Planned, o: AgentOptions, guard: WriteGuar
     }
     guard?.openUploadWindow();
     try {
-      await el.setInputFiles({ name: o.resume.name, mimeType: MIME[path.extname(o.resume.name).toLowerCase()] ?? 'application/octet-stream', buffer: readFileSync(o.resume.path) });
+      await el.setInputFiles({ name: file.name, mimeType: MIME[path.extname(file.name).toLowerCase()] ?? 'application/octet-stream', buffer: readFileSync(file.path) });
       await page.waitForTimeout(Math.min(1500, waitMs));
       await Promise.race([Promise.all(pending), new Promise((r) => setTimeout(r, waitMs * 2.5))]);
     } finally {
@@ -352,7 +365,7 @@ async function fillOne(page: Page, p: Planned, o: AgentOptions, guard: WriteGuar
     }
     const back = await el.evaluate((e) => (e as HTMLInputElement).files?.[0]?.name ?? null).catch(() => undefined);
     if (back === undefined) return UNREAD;
-    return { ok: back === o.resume.name, readBack: back };
+    return { ok: back === file.name, readBack: back };
   }
 
   if (f.type === 'select' || f.type === 'multiselect') {
@@ -394,16 +407,20 @@ async function fillOne(page: Page, p: Planned, o: AgentOptions, guard: WriteGuar
   const single = tag === 'textarea' ? value : value.replace(/[\r\n]+/g, ' ');
   if (/\b(location|city)\b/i.test(f.label) && tag === 'input') return typeLocation(page, el, single, waitMs, o.human ?? null);
   const isPhoneField = f.type === 'tel' || /phone|mobile/i.test(f.label);
+  const digits = (s: string) => s.replace(/\D/g, '');
+  const telOk = (backVal: string) => {
+    const b = digits(backVal);
+    const w = digits(single);
+    return Boolean(b && w && (b.endsWith(w) || (b.length >= 7 && w.endsWith(b))));
+  };
   if (o.human) {
-    const digits = (s: string) => s.replace(/\D/g, '');
     await o.human.typeInto(el, single, fieldKind(f.label, tag === 'textarea' ? 'textarea' : f.type, single), {
-      verify: isPhoneField ? (v) => digits(v).endsWith(digits(single)) : undefined,
+      verify: isPhoneField ? telOk : undefined,
     });
   } else await el.fill(single);
   const back = await el.inputValue().catch(() => null);
   if (back === null) return UNREAD;
-  const isPhone = f.type === 'tel' || /phone|mobile/i.test(f.label);
-  const ok = isPhone ? back.replace(/\D/g, '').endsWith(single.replace(/\D/g, '')) : back.trim() === single.trim();
+  const ok = isPhoneField ? telOk(back) : back.trim() === single.trim();
   return { ok, readBack: back };
 }
 

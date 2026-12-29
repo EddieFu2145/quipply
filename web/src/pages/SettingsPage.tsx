@@ -51,6 +51,9 @@ export const SUBMIT_MODES: { value: SubmitMode; label: string; help: string }[] 
 type SettingsView = {
   settings: Settings;
   dataDir: string;
+  noBrowser?: boolean;
+  browserOpen?: boolean;
+  browserProfileDir?: string;
   apiKeySet: boolean;
   keys: { anthropic: boolean; gemini: boolean; tamu: boolean };
   missingKeys: string[];
@@ -84,6 +87,23 @@ export function SettingsPage() {
     onSuccess: (v) => {
       qc.setQueryData(['settings'], v);
       toast('Settings saved.', 'success');
+    },
+    onError: (e) => toast((e as Error).message, 'error'),
+  });
+
+  const openBrowser = useMutation({
+    mutationFn: () => api<{ opened: boolean; alreadyOpen: boolean; browserOpen: boolean }>('/settings/browser/open', { body: {} }),
+    onSuccess: (r) => {
+      void qc.invalidateQueries({ queryKey: ['settings'] });
+      toast(r.alreadyOpen ? 'Opened a window in the running app Chrome profile.' : 'Opened Chrome with your app profile. Close it before starting auto-apply.', 'success');
+    },
+    onError: (e) => toast((e as Error).message, 'error'),
+  });
+  const closeBrowser = useMutation({
+    mutationFn: () => api<{ closed: boolean; browserOpen: boolean }>('/settings/browser/close', { body: {} }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['settings'] });
+      toast('Closed the Chrome window.', 'info');
     },
     onError: (e) => toast((e as Error).message, 'error'),
   });
@@ -252,13 +272,16 @@ export function SettingsPage() {
               </div>
               <div className="sm:col-span-2">
                 <label className="flex items-center gap-2 text-sm text-slate-200">
-                  <input type="checkbox" {...form.register('contextualAnswers')} /> AI suggestions for situational multiple-choice questions
+                  <input type="checkbox" {...form.register('contextualAnswers')} /> AI answers for questions your profile can’t answer
                 </label>
                 <p className="mt-1 text-xs text-slate-400">
-                  Adds a Suggest with AI button. One model call (your apply model) picks an option for questions like “Which of these
-                  locations are you in?”, using only your city, state, country, relocation and remote answers, graduation and start dates,
-                  target terms and student status. Never your name, contact details, links, school, GPA, work authorization or EEO answers,
-                  and never for sensitive questions, statements or written answers. Each pick is marked “AI-chosen, review”.
+                  Suggest with AI, and Finish &amp; submit before it opens the window, make one model call (your apply model) for questions
+                  like “Which of these locations are you in?”, “Are you able to work from NYC?”, desired compensation, “How did you hear
+                  about us?” and short factual text, using only your city, state, country, relocation, on-site and commute answers,
+                  preferred locations, remote preference, graduation and start dates, target terms, student status, desired compensation
+                  (or minimum pay) and how you heard. Never your name, contact details, links, school, GPA, work authorization or EEO
+                  answers, never for sensitive questions or statements, and never cover letters or essays. Nothing is invented: no
+                  compensation or source without your own. Each answer is marked “AI-chosen, review”.
                 </p>
               </div>
               <div className="sm:col-span-2">
@@ -273,6 +296,40 @@ export function SettingsPage() {
 
         <EmailConnection />
 
+        <Card
+          title="Browser profile"
+          description="Open Chrome with Quipply's isolated profile to sign in to job-site or SSO accounts. Close the window before running auto-apply."
+          actions={
+            <div className="flex items-center gap-2">
+              {v.browserOpen && (
+                <Button size="sm" variant="ghost" loading={closeBrowser.isPending} onClick={() => closeBrowser.mutate()}>
+                  Close window
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={openBrowser.isPending}
+                disabled={Boolean(v.noBrowser)}
+                title={v.noBrowser ? 'Disabled while QUIPPLY_NO_BROWSER=1' : 'Open Chrome using data/browser-profile'}
+                onClick={() => openBrowser.mutate()}
+              >
+                Open Chrome window
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-2 text-sm">
+            <p className="flex flex-wrap items-center gap-2">
+              {v.browserOpen ? <Badge color="green">open</Badge> : <Badge>closed</Badge>}
+              {v.noBrowser && <span className="text-xs text-amber-200">Browser launches disabled (QUIPPLY_NO_BROWSER=1).</span>}
+            </p>
+            {v.browserProfileDir && (
+              <p className="font-mono text-xs break-all text-slate-400">Profile folder: {v.browserProfileDir}</p>
+            )}
+          </div>
+        </Card>
+
         <Card title="Environment" description="Set in .env; restart the server after changing it.">
           <dl className="grid grid-cols-[10rem_1fr] gap-y-2 text-sm">
             <dt className="text-slate-400">Gemini API key</dt>
@@ -281,12 +338,19 @@ export function SettingsPage() {
             <dd>{v.keys.tamu ? <Badge color="green">set</Badge> : <Badge>not set</Badge>}</dd>
             <dt className="text-slate-400">Anthropic API key</dt>
             <dd>{v.keys.anthropic ? <Badge color="green">set</Badge> : <Badge>not set</Badge>}</dd>
-            {v.missingKeys.map((m) => (
-              <dd key={m} className="col-span-2 text-amber-200">{m}</dd>
-            ))}
             <dt className="text-slate-400">Data folder</dt>
             <dd className="font-mono text-xs break-all text-slate-300">{v.dataDir}</dd>
           </dl>
+          {v.missingKeys.length > 0 && (
+            <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-400" role="note">
+              <span className="mt-0.5 shrink-0 text-amber-300"><Icon name="alert" size={15} /></span>
+              <ul className="space-y-1">
+                {v.missingKeys.map((m) => (
+                  <li key={m}>{m}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </Card>
 
         <Card title="Model cost so far" description="Every model call is logged with its tokens and cost.">

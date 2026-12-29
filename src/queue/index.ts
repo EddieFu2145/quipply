@@ -419,8 +419,9 @@ export class WorkQueue {
 
   private fillBlockedReason(): string | null {
     const { cfg } = this.d;
-    const active = this.d.db.select({ id: applyRuns.id, state: applyRuns.state }).from(applyRuns).where(isNotNull(applyRuns.active)).get();
-    if (active && !this.isQueueRun(active.id)) return active.state === 'taking_over' ? 'You have a form open in a window; filling continues when you finish or close it.' : 'Another application is being filled or submitted.';
+    // Forms open in their windows for you (taking_over) don't pause the queue; a form filling or submitting does.
+    const active = this.d.db.select({ id: applyRuns.id, state: applyRuns.state }).from(applyRuns).where(isNotNull(applyRuns.active)).all();
+    if (active.some((r) => r.state !== 'taking_over' && !this.isQueueRun(r.id))) return 'Another application is being filled or submitted.';
     const waiting = this.waitingForYou();
     if (waiting >= WAITING_CAP) return `${waiting} filled forms are waiting for you; filling continues when you submit, remove or close one.`;
     if (this.fillsToday() >= cfg.dailyFillCap) return `Daily fill cap reached (${cfg.dailyFillCap}). Raise it in Settings, or continue tomorrow.`;
@@ -548,9 +549,8 @@ export class WorkQueue {
         this.start(item, () => this.runDescribe(item, hasText ? null : site));
       } else {
         if (filling >= 1) continue;
-        // Its score first, when one is pending.
-        const scorePending = db.select({ id: workItems.id }).from(workItems).where(and(eq(workItems.jobId, item.jobId), eq(workItems.kind, 'score'), inArray(workItems.state, ['queued', 'running']))).get();
-        if (scorePending) continue;
+        // A fill doesn't wait for the job's AI score (nothing in the fill reads it, and it could sit behind a long
+        // scoring batch). It reads the description itself when missing, so eligibility still sees the full text.
         fillBlocked ??= this.fillBlockedReason() ?? false;
         if (fillBlocked) continue;
         if (this.companyBusy(company, item.jobId)) continue;
@@ -693,10 +693,19 @@ export class WorkQueue {
 
   private async runFill(item: Row): Promise<FillResult> {
     const { db, fetchImpl } = this.d;
+    // QUIPPLY_NO_BROWSER=1 (scratch and QA servers): stop before reading the form or opening anything.
+    if (browserDisabled()) {
+      const first = this.fillCheck(item.jobId);
+      return first ?? { state: 'failed', detail: NO_BROWSER_MESSAGE };
+    }
+    // The description, if it isn't saved yet: the eligibility rules (citizenship, sponsorship, clearance) need its text.
+    // Without it they run on the listing alone, as before.
+    if (!db.select({ t: jobDescriptions.text }).from(jobDescriptions).where(eq(jobDescriptions.jobId, item.jobId)).get()?.t) {
+      db.update(workItems).set({ detail: 'reading the description' }).where(eq(workItems.id, item.id)).run();
+      await fetchAndStoreDescription(db, item.jobId, fetchImpl, this.d.render).catch(() => undefined);
+    }
     const first = this.fillCheck(item.jobId);
     if (first) return first;
-    // QUIPPLY_NO_BROWSER=1 (scratch and QA servers): stop before reading the form or opening anything.
-    if (browserDisabled()) return { state: 'failed', detail: NO_BROWSER_MESSAGE };
 
     // Spacing between fills: wait here, inside the running item (Cancel or Undo ends the wait).
     const waitMs = this.spacingLeft(item.id);

@@ -276,7 +276,7 @@ describe('the queue never builds up fills by accident', () => {
     const waits: { ms: number; detail: string | null }[] = [];
     let mode: 'pass' | 'hold' = 'pass';
     const sleep: QueueDeps['sleep'] = (ms, signal) => {
-      waits.push({ ms, detail: items(db).find((i) => i.state === 'running')?.detail ?? null });
+      waits.push({ ms, detail: fills(db).find((i) => i.state === 'running')?.detail ?? null });
       if (mode === 'pass') return Promise.resolve();
       return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     };
@@ -346,5 +346,20 @@ describe('settings', () => {
     const good = await call('PUT', '/api/settings', { ...current, fillMode: 'immediate', dailyFillCap: 10, fillSpacingSeconds: 0 });
     expect(good.json().settings).toMatchObject({ fillMode: 'immediate', dailyFillCap: 10, fillSpacingSeconds: 0 });
     await app.close();
+  });
+});
+
+describe('fills never wait behind scoring', () => {
+  it('starts a confirmed fill while every scoring slot is busy and its own score is still queued', async () => {
+    const { db, q, opened } = setupQueue({ fillSpacingSeconds: 0, queueConcurrency: 1 });
+    // A long scoring batch: one score running (the only slot), its own score queued behind it.
+    const other = addJob(db);
+    db.insert(workItems).values({ jobId: other, kind: 'score', state: 'running', priority: 0, sortKey: 1, startedAt: T0 }).run();
+    const a = addJob(db, { userStatus: 'interested' });
+    db.insert(workItems).values({ jobId: a, kind: 'score', state: 'queued', priority: 5, sortKey: 1 }).run();
+    q.confirmFill([a]);
+    await q.idle();
+    expect(opened).toHaveLength(1);
+    expect(fills(db).find((f) => f.jobId === a)?.state).not.toBe('queued');
   });
 });

@@ -1,5 +1,107 @@
 # Changelog
 
+## Matcher from main: profile facts by ID (`rubric@5`, `match-fit@3`) (2026-12-02)
+
+- **Brought over from `main`** (346c91e, the teammate's matcher fix), without merging the branches. The model used to be asked for word-for-word profile quotes and often wrote summaries instead, which the quote check rejected: one real job scored 0/100 with 9 of 10 requirements thrown out (68 "good" with the fix, per main's changelog). Now the profile goes to the model as numbered facts (`src/match/facts.ts`) that it cites by ID; code checks the IDs and the posting quotes. `grad_window` also reads deadlines ("graduating by August 2027").
+- **Files:** copied from main: `src/match/{facts,llm-fit,phrases,quote-check}.ts`, `match-fit@3.md`, `fixtures/match/recorded-fit.json`, `tests/{matcher,eligibility}.test.ts`. 3-way merged with this branch's changes: `src/match/{eligibility,matcher,score}.ts`, `src/shared/match.ts`, `MatchPanel.tsx`, `tests/score.test.ts`. Not brought over: main's resume import v2, model dropdowns and TAMU provider changes.
+- **Weights, caps and verdict thresholds are unchanged** (`SCORE_CONFIG`). The freeze test now pins `rubric@5`.
+- **Existing scores show as stale**; rescore them (**Rescore stale**, or as you swipe).
+- Tests: 434 pass. Not checked live on this branch (main verified it with `tamu:protected.Claude-Haiku-4.5`).
+
+## Fixes: phone country, vanishing fields, several open forms, Show window (2026-12-02)
+
+- **Phone country failed on every Greenhouse form** (regression from the 2026-12-01 change): Greenhouse lists the option as "United States +1" (seen in run #33), and the new matcher only stripped "(+1)". It now strips a dial code with or without brackets (`optionMatches`, tested).
+- **Fields the page removes** (Race after the Hispanic/Latino answer) waited 30 s each; the element check and the dropdown read-back now give up after 4 s, so an optional field is skipped as "not shown on the page".
+- **Several forms open at once:** "One at a time for now" is gone. Forms open in their windows (`taking_over`) no longer block another takeover, a background run, or the queue. Only one form fills at a time (`browserBusy`); a takeover asked for while another fills waits for it, then opens.
+- **Show window:** a button on each open form (job panel and Applying page) moves its window on screen and in front. Windows are now minimized then restored when shown, since Windows won't let a background app raise a window otherwise. The Applying page shows a card per open form.
+- **Settings › Browser profile window:** while it's open, a form can't open (Chrome would hand the launch to that window, with no debugging port). This now says so instead of "Chrome failed to start".
+- **Greenhouse Education section was never filled:** the Job Board API only flags it (`"education": "education_required"`, verified live on zyngaearlycareers/6210506004); its School, Degree, Discipline, start/end month and year fields exist only on the page, so the plan never had them. The filler now adds them from Profile › Education (your college entry, not high school) when the page has `#school--0`, and they fill, read back and get outlined like any field. Degree is matched by meaning ("BS" picks "Bachelor's Degree"); School uses the multi-campus picker.
+- **Fills no longer wait behind scoring:** a fill used to wait for its job's AI score, which could sit behind a whole scoring batch (3 at a time, ~18 s each), though nothing in the fill reads the score. Fills now start right away and read the description themselves when it's missing, so the eligibility rules still see the full text. The score still runs alongside for the deck and the Ready to fill order.
+- **Form windows come up over everything (Windows):** when a form window is placed on screen (Finish & submit, the handover, Show window), `src/browser/foreground.ts` runs a short built-in PowerShell script that finds the window by Chrome's process and tab title, pins it on top for a moment, then gives it focus (AttachThreadInput + SetForegroundWindow). No keys or clicks are sent; no dependency added. Checked: the script compiles and runs (~0.8 s).
+- **Pulls keep Greenhouse only** (`PULL_ATS_TYPES`), for now. The next pull closes the 26 active Lever jobs (2 marked Interested); add `'lever'` back to turn it on again.
+- **Not verified live:** Show window raising over another app's window; several takeovers at once on real sites; the Education section in a real browser (the test fixture has no Education section).
+
+## Repeat question fixes: education dates, school/degree matching, citizenship rules, profile write-backs (2026-12-01)
+
+- **Education fields & option matching** (`catalog@3` in `src/apply/catalog.ts`, `src/apply/options.ts`, `src/apply/answers.ts`, `src/apply/greenhouse-fill.ts`):
+  - Added `education_start` (`Start date year`, `Start date month`, `Education start date`) reading `education[0].start`, and extended `graduation` to handle `End date year` / `End date month` while excluding Education start dates from `earliest_start`.
+  - Added `minor`, `gpa_scale`, and `current_title` (`experience`), plus `preferences.relocate` fallback on `relocate`.
+  - Added `school` meaning matching (`pickSchool`, disambiguating multi-campus lists using `contact.city` / `contact.state`, also in Greenhouse's live combobox picker), `major` aliases (`pickMajor`, checking all `education[0].majors`), `BS`/`BA`/`MS`/`MA` track disambiguation in `pickDegree` (plus completed-degree selection when asked for highest completed degree), and wired `US_STATES` into `fitToField` for `kind: 'state'`.
+- **Citizenship derivations & profile write-backs** (`src/apply/catalog.ts`, `src/apply/service.ts`):
+  - When `workAuth.citizenship` is `us_citizen` or `permanent_resident`, `sponsored_status`, `student_visa`, `cpt_required`, and ITAR `export_control` answer deterministically (`No` / `Yes`) while sanctioned-country citizenship questions remain `bankOnly`. Added `clearance_level` for active clearances.
+  - Added Profile write-back targets (`saveAnswer`) for `workAuth.{authorizedUS,sponsorship,clearance,citizenship}` and `education.0.{school,degreeType,majors.0,gpa,start,graduation}`, so answering once cascades to dependent questions.
+  - Updated `savedAnswers()` to include `profile.answerBank` entries for the Lever agent, tightened `apply_questions` sensitivity flags on re-plan, included `job.company` and `job.locations` in `inputsKey()`, fixed short company-name word-boundary replacement in `normalizeLabel` / `baseClean`, preserved `"in US"` before stopword stripping, expanded `SENSITIVE` / `FOLLOW_UP`, and wired `kind`/`meaningOf`/`schoolHints` into `resolveMapping`.
+- **Greenhouse dropdown & phone filling** (`src/browser/human/index.ts`, `src/apply/greenhouse-fill.ts`, `src/apply/catalog.ts`, `src/apply/options.ts`, `src/apply/agent.ts`):
+  - Fixed `human.click()` on `react-select` comboboxes (`#country`, `#gender`/demographics, `#school`, etc.): aims at `.select__value-container` when the inline `<input>` is 2px wide under `.select__placeholder`, treats `.select__control` hits as hitting the combobox, and scrolls clipped options inside scrollable dropdown menus (`scrollIntoViewIfNeeded`) before clicking.
+  - Canonicalized `"US"`/`"USA"` to `"United States"` in `phoneCountry()`, retried `#country` once instead of swallowing errors, matched `Cisgender` / `Male / Man` gender option variants, and accepted stripped `+1` country codes when verifying `tel` inputs.
+- **Multi-window background caching & top-up reuse** (`src/browser/session.ts`, `src/apply/runs.ts`):
+  - `launchSession` now pools the running Chrome process per `browser-profile` and opens each additional window via CDP `Target.createTarget({ newWindow: true })`, closing only that target unless it is the last window.
+  - `runs.ts` keeps up to 5 parked background windows in a per-job map instead of closing earlier jobs when the next fill starts, and `executeTakeover` reuses a parked window on `inputsKey` changes by topping up only newly-answered Greenhouse fields (or showing the window immediately with state `opening` when nothing changed).
+- **Tests:** added unit tests in `tests/answer-variants.test.ts`, `tests/answer-system.test.ts`, and `tests/apply-run.test.ts`.
+- **Not verified live:** against real Greenhouse/Lever forms in a live browser.
+
+## Finish & submit, Recent runs tidy, AI answers on, transcript upload (2026-12-01)
+
+- **Finish & submit** (`POST /api/jobs/:id/application/finish`, `src/server/routes/apply.ts`): the one primary action on every run that isn't sent. In dashboard/auto mode a complete form waiting in its window goes to the confirm step (the app presses Submit once); otherwise it reads the form if needed, runs the AI answers step for required questions still waiting (one call, when on), and opens a visible window: the parked one if it matches the current plan, else a fresh fill (a stale plan is simply recomputed). Manual mode: you click Submit in the window. The job panel's primary is Finish & submit too; "Refill in background" stays there as a ghost action.
+- **Applying › Recent runs** (`web/src/pages/ApplyingPage.tsx`): split into **In progress / needs you** and **Applied** (collapsed, kept). One status pill per row, "N fields left: …" on one line, no Fill again / Fill in a window. **Open** opens the job panel scrolled to its Application section (`JobPanel focus="application"`). **Clear finished (N)**; **Dismiss from list** hides a sent run (`apply_runs.hidden_at`, `POST …/runs/:runId/hide`) without deleting it, so the never-apply-twice guard holds.
+- **AI answers** (`src/apply/context.ts`, prompt `apply-context@2`): on by default (an "off" saved under the old default loads as on; `settingsVersion: 2` marks newer files). Now also logistics yes/no, compensation ranges, "how did you hear" (by meaning) and short text (≤ 2 sentences, numbers must be facts); never long-form, sensitive or attestation questions. Whitelist gains onsite, commute, preferred locations, desired compensation (or minimum pay) and how you heard. Compensation and referral source are refused unless you have that fact. Every answer is "AI-chosen, review"; `autoSubmitAiChosen` still gates auto-submit.
+- **Code answers** (`catalog@2`): Phone country from the phone's calling code (+1 → United States) even with Contact › country empty, also for Greenhouse's page-only picker; desired compensation falls back to Preferences › minimum pay.
+- **Transcript (PDF)** in Profile › Education (`src/profile/transcripts.ts`, `/api/transcripts`): upload, replace, remove, default flag; stored under `<DATA_DIR>/transcripts` with the original name. Transcript file fields (Greenhouse and the Lever agent) upload it the same way as the resume. GPA read by code from the text layer fills an empty GPA; no model ever sees it. Migration `0010_transcripts_and_run_hiding`.
+- **Tests:** new `tests/finish-and-transcript.test.ts`, extended `tests/answer-system.test.ts` with the hand-written fixture `fixtures/apply/context-response@2.json` (no live model call); one variant relabelled (transcript upload). 423 tests pass; typecheck and lint clean. UI check: two new scenarios (`applying-applied`, `applying-open-application`); 86 screens, 0 failing in both observe (3 warnings: resume-import sticky bar, swipe title tap targets, both pre-existing) and classic (4 warnings, pre-existing). The panel-submit-confirm scenario now answers `/finish` itself.
+- **Not verified live:** Finish & submit against a real form; that real "Phone country" pickers accept "United States (+1)"-style options.
+
+## Fix Fill in a window in Recent runs & off-screen takeover visibility (2026-12-01)
+
+- **Windows off-screen takeover visibility** (`src/browser/session.ts`):
+  - Changed `chromeSpawnOptions` so off-screen Chrome launches with `windowsHide: false` (only `--headless=new` sets `windowsHide: true`). On Windows, `windowsHide: true` passed `SW_HIDE` to `chrome.exe`, keeping the browser HWND invisible even after `session.show()` moved its bounds on-screen via `Browser.setWindowBounds`.
+  - `placeWindow` also sends `Target.activateTarget` when placing a window on-screen.
+- **Applying → Recent runs** (`web/src/pages/ApplyingPage.tsx`):
+  - Excluded all runs of `d.active.jobId` from **Recent runs** while a run for that job is active in **Now applying**, preventing an older `needs_input` run from appearing with a dead **Fill in a window** button (`startTakeover` returns `started: false` when that job is already active).
+  - Restricted action buttons (**Fill in a window** / **Take over** / **Fill again**) in **Recent runs** to each job's primary row, and added toast feedback on click.
+
+## Open Chrome window on the app profile (Settings › Browser profile) (2026-12-01)
+
+- **Browser launcher** (`src/browser/session.ts`, `src/server/routes/settings.ts`):
+  - Added `openUserBrowser`, `closeUserBrowser`, `isUserBrowserOpen`, and `userBrowserArgs` to launch Chrome directly on `data/browser-profile` without `--remote-debugging-port` or automation flags, so you can sign in to accounts in the app's isolated profile.
+  - Respects `QUIPPLY_NO_BROWSER=1` (throws `BrowserDisabledError`, returning `409` from `POST /api/settings/browser/open`).
+  - Added `POST /api/settings/browser/open` and `POST /api/settings/browser/close`, plus `browserOpen` and `browserProfileDir` in `GET /api/settings`.
+- **Settings UI** (`web/src/pages/SettingsPage.tsx`, `SPEC.md`):
+  - Added the **Browser profile** card with **Open Chrome window** (disabled when `QUIPPLY_NO_BROWSER=1`) and **Close window**, plus a reminder to close Chrome before starting auto-apply.
+- **Tests:** `corepack pnpm typecheck`, `corepack pnpm lint`, and `corepack pnpm test` (409 passed across 39 files, including new kill-switch and `userBrowserArgs` tests in `tests/kill-switch.test.ts`).
+
+## Pulls restricted strictly to Greenhouse and Lever (2026-12-01)
+
+- **Pull filtering** (`src/jobs/pull.ts`, `SPEC.md`):
+  - `pullJobs` now defaults to `PULL_ATS_TYPES = ['greenhouse', 'lever']` and skips postings from any other ATS before upsert.
+  - If active stored jobs from another platform remain in the database (from an earlier unfiltered pull), the next pull skips the `ETag` shortcut once so those older non-Greenhouse/Lever postings are marked closed (`active = false`); subsequent pulls resume `304 Not Modified`.
+- **Tests & seed:**
+  - Updated `tests/pull.test.ts` (verifying non-GH/Lever postings are skipped and older active non-GH/Lever rows close on the next pull even with a matching `ETag`, then `304` resumes) and `scripts/ui-seed.ts` slices (`43` active GH/Lever jobs in `fixtures/listings-slice.json`).
+  - `corepack pnpm typecheck`, `corepack pnpm lint`, `corepack pnpm test` (408 passed across 39 files), and `corepack pnpm test:ui` (0 failing in both `observe` and `classic` on scratch servers) clean.
+
+## Ready to fill checkmarks persist, and Observe polish (Brief 09 Part A) (2026-12-01)
+
+QA pass on the score-first deck and answer system, persisted **Ready to fill** checkmarks, and **Brief 09 Part A** (`docs/briefs/09-observe-polish-and-efficient-scoring.md`).
+
+- **Ready to fill selection stays unchecked** (`web/src/pages/applying/ready-store.ts`, `ReadyToFillSection.tsx`):
+  - Checkmark state is saved in memory and `localStorage` (`quipply.ready-to-fill.v1`) with the set of seen tray job IDs, so unchecking some or all jobs keeps them unchecked in **Ready to fill** across navigation, reloads, `Remove` / `Undo`, and `Start filling` (while newly liked jobs still check if under the per-click cap).
+  - Added a selection bar (`N of M selected`, **Uncheck all** / **Select all**) without changing the tray's removal flows.
+- **Observe polish (Brief 09 Part A + QA findings):**
+  - **Radios & checkboxes** (`web/src/observe.css`): emerald `accent-color` on all radios and checkboxes in Observe.
+  - **Job drawer status control** (`JobPanel.tsx`, `observe.css`): pill segmented control with emerald selected state.
+  - **Disabled buttons** (`observe.css`): distinct lower-contrast disabled styling with `cursor: not-allowed` and no hover lift.
+  - **Resume import bar** (`ResumeImportPage.tsx`, `observe.css`): liquid glass sticky action bar with top border and `pb-24` bottom list padding.
+  - **Sheets alignment** (`observe.css`): aligned left/right gutters (`284` / `1404` at `1440` wide) and toolbar/grid spacing to match other pages.
+  - **Environment warnings** (`SettingsPage.tsx`, `Icon.tsx`): grouped missing-key notices into one muted warning callout with an alert icon.
+  - **Profile nav** (`ProfilePage.tsx`, `observe.css`): larger, higher-contrast nav items and check icons, with page section order (`Writing samples` then `Application answers`) matching the left nav.
+  - **Applying run rows** (`ApplyingPage.tsx`): only `Take over` stays primary while dormant row actions (`Fill again`, `Fill in a window`) use `secondary` and `Open` / `Screenshot` / `Remove` stay `ghost`; timestamps keep `whitespace-nowrap` on narrow screens.
+  - **Swipe notices & board grammar** (`observe.css`, `JobsPage.tsx`): raised `.swipe-notices` (`top: -18px`) so `Marked Interested` no longer overlaps the card title link when the slow-down banner is visible; singular `"1 result"` on the board.
+  - **`RESTORE.md`** (`data/backups/ui-classic-2026-12-01/RESTORE.md`): noted to move `web` outside the repo (`../web.observe`) so `tsc`/`eslint` don't pick it up, and that `tests/theme*.test.ts` fail after a full file revert unless also deleted/restored.
+- **Tests & UI checks:**
+  - `corepack pnpm typecheck` and `corepack pnpm lint` clean.
+  - `corepack pnpm test`: 407 passed across 39 files (`tests/ready-store.test.ts` adds 5 tests; `tests/browser-human.test.ts` passed all 6 browser tests and hit a Windows temp-dir `EPERM` lock in `afterAll` `rmSync`).
+  - `corepack pnpm test:ui` on scratch servers (`QUIPPLY_NO_BROWSER=1`, blank model keys): `observe` 82 screens checked, 0 failing, 3 warnings; `classic` 82 screens checked, 0 failing, 4 warnings.
+  - 6 Playwright QA scenarios (coverage, Standard answers, Ready to fill uncheck persistence, grouped open questions & dismissals, AI-chosen badge, pinned deck & eligibility override): all 6 passed with 0 console or API errors.
+
 ## Answers that survive wording changes, saved to your profile (2026-12-01)
 
 Brief 05 (`docs/briefs/05-profile-answer-system.md`), with its defaults, plus the removal and scoping fixes you asked for on the Applying page.

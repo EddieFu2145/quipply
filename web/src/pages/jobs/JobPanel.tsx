@@ -118,7 +118,7 @@ function DescriptionSection({ job }: { job: JobDetail }) {
         !pasting && (
           <p className="text-sm text-slate-400">
             Not fetched yet. Fetch it, or{' '}
-            <button className="text-indigo-200 hover:underline" onClick={() => setPasting(true)}>
+            <button className="inline-block py-3 text-indigo-200 hover:underline" onClick={() => setPasting(true)}>
               paste it yourself
             </button>
             .
@@ -130,7 +130,8 @@ function DescriptionSection({ job }: { job: JobDetail }) {
   );
 }
 
-export function JobPanel({ id, onClose }: { id: number; onClose: () => void }) {
+/** `focus="application"` (Applying › Open): scroll straight to the Application section, past the description. */
+export function JobPanel({ id, onClose, focus }: { id: number; onClose: () => void; focus?: 'application' }) {
   const toast = useToast();
   const panelRef = useRef<HTMLElement>(null);
   const updateRow = useUpdateJobRow();
@@ -172,6 +173,21 @@ export function JobPanel({ id, onClose }: { id: number; onClose: () => void }) {
   });
 
   const j = q.data;
+  const appRef = useRef<HTMLDivElement>(null);
+  const loaded = Boolean(j);
+  useEffect(() => {
+    if (focus !== 'application' || !loaded) return;
+    // After the sections render: put the Application section at the top of the panel's scroll area.
+    // Again once the match and application data above it have loaded and changed the heights.
+    const go = () => {
+      const el = appRef.current;
+      const box = el?.closest<HTMLElement>('.detail-content');
+      if (!el || !box) return;
+      box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - 8;
+    };
+    const timers = [window.setTimeout(go, 50), window.setTimeout(go, 400), window.setTimeout(go, 900)];
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [focus, loaded]);
   return (
     <><div className="detail-overlay" onClick={onClose} aria-hidden="true" /><aside ref={panelRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={j ? `${j.title} at ${j.company}` : 'Job details'} className="job-detail">
       <header className="flex items-start gap-3 border-b border-slate-800">
@@ -218,7 +234,7 @@ export function JobPanel({ id, onClose }: { id: number; onClose: () => void }) {
 
           <section>
             <h3 className="mb-2 text-xs font-semibold tracking-wide text-slate-400 uppercase">Your status</h3>
-            <div className="inline-flex overflow-hidden rounded-md border border-slate-700">
+            <div className="status-segment inline-flex overflow-hidden rounded-md border border-slate-700">
               {USER_STATUSES.map((s) => (
                 <button
                   key={s}
@@ -249,7 +265,10 @@ export function JobPanel({ id, onClose }: { id: number; onClose: () => void }) {
           <OverrideAndStack job={j} />
           <DescriptionSection job={j} />
           <MatchPanel job={j} />
-          <ApplicationPanel job={j} />
+          {/* Opened for the application: tall enough that it can scroll to the top of the panel even when it's short. */}
+          <div ref={appRef} data-section="application" className={focus === 'application' ? 'scroll-mt-4 min-h-[70vh]' : 'scroll-mt-4'}>
+            <ApplicationPanel job={j} />
+          </div>
         </div>
       )}
     </aside></>

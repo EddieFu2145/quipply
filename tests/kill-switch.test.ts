@@ -3,14 +3,16 @@ import { readFileSync } from 'node:fs';
 import { eq } from 'drizzle-orm';
 import { jobDescriptions, jobs, workItems } from '../src/db/schema';
 import { NO_BROWSER_MESSAGE, browserDisabled } from '../src/browser/kill-switch';
-import { headlessOpener, launchSession, offScreenOpener, visibleOpener } from '../src/browser/session';
+import { chromeSpawnOptions, headlessOpener, launchSession, offScreenOpener, openUserBrowser, userBrowserArgs, visibleOpener } from '../src/browser/session';
+import { buildApp } from '../src/server/app';
+import { TOKEN_HEADER } from '../src/server/security';
 import { renderWithChromium } from '../src/browser/render';
 import { executeRun, startRun } from '../src/apply/runs';
 import { prepareApplication } from '../src/apply/service';
 import { FakeLlmClient } from '../src/llm/client';
 import { writeProfile } from '../src/profile/service';
 import { WorkQueue } from '../src/queue';
-import { fakeFetch, fakeProfile, fixture, json, testConfig, testDb } from './helpers';
+import { TEST_TOKEN, fakeFetch, fakeProfile, fixture, json, testConfig, testDb } from './helpers';
 
 /**
  * QUIPPLY_NO_BROWSER=1: scratch and QA servers can never open a browser (and so never reach a job site through one).
@@ -38,12 +40,29 @@ describe('QUIPPLY_NO_BROWSER kill switch', () => {
     vi.stubEnv('QUIPPLY_NO_BROWSER', '1');
     expect(browserDisabled()).toBe(true);
     const dir = testConfig().dataDir;
-    for (const open of [offScreenOpener(dir), visibleOpener(dir), headlessOpener(dir), () => launchSession(dir, 'offscreen')]) {
+    for (const open of [offScreenOpener(dir), visibleOpener(dir), headlessOpener(dir), () => launchSession(dir, 'offscreen'), () => openUserBrowser(dir)]) {
       await expect(open()).rejects.toThrow(NO_BROWSER_MESSAGE);
     }
+    const app = await buildApp({ db: testDb(), cfg: testConfig({ dataDir: dir }) });
+    const res = await app.inject({ method: 'POST', url: '/api/settings/browser/open', headers: { host: '127.0.0.1:4317', [TOKEN_HEADER]: TEST_TOKEN }, payload: {} });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe(NO_BROWSER_MESSAGE);
     await expect(renderWithChromium('https://example.com/jobs/1')).rejects.toThrow(NO_BROWSER_MESSAGE);
     vi.stubEnv('QUIPPLY_NO_BROWSER', '');
     expect(browserDisabled()).toBe(false);
+  });
+
+  it('userBrowserArgs launches a clean profile window without debugging or automation switches', () => {
+    const args = userBrowserArgs('/tmp/browser-profile');
+    expect(args).toContain('--user-data-dir=/tmp/browser-profile');
+    expect(args).toContain('--disable-blink-features=AutomationControlled');
+    expect(args.some((a) => /--remote-debugging-|--no-sandbox|--enable-automation|--headless/.test(a))).toBe(false);
+  });
+
+  it('keeps off-screen Chrome windows unhidden at OS level so show() can move them onto screen', () => {
+    expect(chromeSpawnOptions('offscreen').windowsHide).toBe(false);
+    expect(chromeSpawnOptions('onscreen').windowsHide).toBe(false);
+    expect(chromeSpawnOptions('headless').windowsHide).toBe(true);
   });
 
   it('a run started from a button ends failed with the reason', async () => {

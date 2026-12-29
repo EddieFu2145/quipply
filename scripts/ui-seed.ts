@@ -190,12 +190,12 @@ await prepareApplication(db, leverId, { fetchImpl: impl });
 // Descriptions for the seeded jobs and the first few board jobs, so the job panel and Swipe details have text.
 const description = readFileSync('fixtures/match/description.txt', 'utf8');
 const board = db.select().from(jobs).where(eq(jobs.source, 'simplify-internships')).all().filter((j) => j.active);
-const withText = [ghId, leverId, ...board.slice(0, 20).map((j) => j.id)];
+const withText = [ghId, leverId, ...board.slice(0, 14).map((j) => j.id)];
 for (const id of withText) db.insert(jobDescriptions).values({ jobId: id, text: description, method: 'greenhouse_api', fetchedAt: now }).run();
 
 // Fake scores across every verdict, one stale, so the board's score column and the match panel have content.
 const verdictFor = (s: number): MatchResult['verdict'] => (s >= 80 ? 'strong' : s >= 65 ? 'good' : s >= 50 ? 'stretch' : 'weak');
-const scored = [ghId, leverId, ...board.slice(0, 20).map((j) => j.id)];
+const scored = [ghId, leverId, ...board.slice(0, 14).map((j) => j.id)];
 scored.forEach((id, i) => {
   const score = [91, 84, 77, 72, 68, 61, 55, 48, 39, 88, 66, 52][i % 12]!;
   const result: MatchResult = {
@@ -221,20 +221,20 @@ const FAKE_POSTINGS = [
   'Infrastructure Intern (fake posting for UI checks)\n\nWhat you need\n- Experience with Go or Rust programming\n- Kubernetes and Docker\n- Terraform and AWS\n- Linux fundamentals\n\nBonus\n- Prometheus and Grafana',
   'Backend Intern (fake posting for UI checks)\n\nRequirements\n- Python and PostgreSQL\n- Building REST APIs\n- Docker\n\nPreferred\n- Kafka\n- GCP',
 ];
-const unscoredBoard = board.slice(32, 44);
+const unscoredBoard = board.slice(25, 40);
 unscoredBoard.forEach((j, i) => {
   db.insert(jobDescriptions).values({ jobId: j.id, text: FAKE_POSTINGS[i % FAKE_POSTINGS.length]!, method: 'greenhouse_api', fetchedAt: now }).onConflictDoNothing().run();
 });
 // A job a rule blocks that you marked eligible anyway, and one left ineligible: give two jobs a term the profile
 // doesn't want, then override the first (your decision; the seed stands in for the button).
-const blockable = board.slice(44, 46);
+const blockable = board.slice(40, 42);
 for (const j of blockable) db.update(jobs).set({ terms: ['Fall 2031'] }).where(eq(jobs.id, j.id)).run();
 if (blockable[0]) setEligibilityOverride(db, blockable[0].id, true);
 
 // A few statuses so the status filters and the Applying page have something to show.
-board.slice(20, 26).forEach((j) => db.update(jobs).set({ userStatus: 'interested' }).where(eq(jobs.id, j.id)).run());
-board.slice(26, 30).forEach((j) => db.update(jobs).set({ userStatus: 'skipped' }).where(eq(jobs.id, j.id)).run());
-board.slice(30, 32).forEach((j) => db.update(jobs).set({ userStatus: 'applied' }).where(eq(jobs.id, j.id)).run());
+board.slice(14, 19).forEach((j) => db.update(jobs).set({ userStatus: 'interested' }).where(eq(jobs.id, j.id)).run());
+board.slice(19, 23).forEach((j) => db.update(jobs).set({ userStatus: 'skipped' }).where(eq(jobs.id, j.id)).run());
+board.slice(23, 25).forEach((j) => db.update(jobs).set({ userStatus: 'applied' }).where(eq(jobs.id, j.id)).run());
 
 // A third prepared job whose last run used older answers ("plan changed since" → Fill again).
 const GH2_URL = 'https://job-boards.greenhouse.io/examplerobotics/jobs/1000000001';
@@ -265,10 +265,10 @@ seedRun(db, leverId, { state: 'ready_for_review', minutesAgo: 5, captcha: 'hCapt
 // Example Robotics: filled with answers you've changed since ("plan changed since").
 seedRun(db, gh2Id, { state: 'needs_input', minutesAgo: 30, key: 'older-answers' });
 // Sent applications: kept and locked. One was submitted by automatic mode.
-seedRun(db, board[20]!.id, { state: 'submitted', minutesAgo: 300, auto: true });
-seedRun(db, board[21]!.id, { state: 'submit_unconfirmed', minutesAgo: 200 });
-seedRun(db, board[22]!.id, { state: 'submitted', minutesAgo: 400, mode: 'takeover' });
-seedRun(db, board[23]!.id, { state: 'failed', minutesAgo: 90, error: 'Fake failure for UI checks: the page timed out.' });
+seedRun(db, board[14]!.id, { state: 'submitted', minutesAgo: 300, auto: true });
+seedRun(db, board[15]!.id, { state: 'submit_unconfirmed', minutesAgo: 200 });
+seedRun(db, board[16]!.id, { state: 'submitted', minutesAgo: 400, mode: 'takeover' });
+seedRun(db, board[17]!.id, { state: 'failed', minutesAgo: 90, error: 'Fake failure for UI checks: the page timed out.' });
 
 // The work queue in every finished state, plus paused ones (what a restart leaves). --active adds queued and running.
 const qNow = Date.now();

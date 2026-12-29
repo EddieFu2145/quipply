@@ -1,18 +1,23 @@
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, isNull, notInArray } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { jobPulls, jobs } from '../db/schema';
-import type { PullSummary } from '../shared/job';
+import type { AtsType, PullSummary } from '../shared/job';
 import { detectAts } from './ats';
 import { RawListing, type JobSource } from './sources/types';
+
+/** Platforms kept by Pull jobs: Greenhouse only for now (Dec 2, 2026; Lever paused until its CAPTCHA is checked live). */
+export const PULL_ATS_TYPES = ['greenhouse'] as const satisfies readonly AtsType[];
 
 export type PullOptions = {
   /** Keep only postings from the last N days. Null means all. */
   windowDays: number | null;
   /** Current time in ms; injectable for tests. */
   now?: number;
+  /** Allowed ATS platforms; defaults to PULL_ATS_TYPES (Greenhouse). */
+  atsTypes?: readonly AtsType[];
 };
 
-type JobValues = Omit<typeof jobs.$inferInsert, 'id' | 'createdAt' | 'updatedAt' | 'userStatus' | 'notes'>;
+type JobValues = Omit<typeof jobs.$inferInsert, 'id' | 'createdAt' | 'updatedAt' | 'userStatus' | 'notes' | 'atsType'> & { atsType: AtsType };
 
 function toValues(source: string, l: RawListing): JobValues {
   return {
@@ -93,6 +98,7 @@ export function latestContentPullId(db: Db): number | null {
 export async function pullJobs(db: Db, source: JobSource, opts: PullOptions): Promise<PullSummary> {
   const now = opts.now ?? Date.now();
   const windowDays = opts.windowDays && opts.windowDays > 0 ? opts.windowDays : null;
+  const allowed = new Set<AtsType>(opts.atsTypes ?? PULL_ATS_TYPES);
 
   const last = db
     .select()
@@ -107,7 +113,14 @@ export async function pullJobs(db: Db, source: JobSource, opts: PullOptions): Pr
       ? last.windowDays !== null
       : last.windowDays !== null && windowDays > last.windowDays
     : false;
-  const etag = last && !widened ? last.etag : null;
+  // Also skip ETag once if an earlier unfiltered pull left active jobs from platforms we no longer pull.
+  const hasDisallowedActive = db
+    .select({ id: jobs.id })
+    .from(jobs)
+    .where(and(eq(jobs.source, source.id), eq(jobs.active, true), notInArray(jobs.atsType, [...allowed])))
+    .limit(1)
+    .get();
+  const etag = last && !widened && !hasDisallowedActive ? last.etag : null;
 
   const pull = db
     .insert(jobPulls)
@@ -148,9 +161,10 @@ export async function pullJobs(db: Db, source: JobSource, opts: PullOptions): Pr
           continue;
         }
         const l = parsed.data;
+        const values = toValues(source.id, l);
+        if (!allowed.has(values.atsType)) continue;
         if (seen.has(l.id)) continue;
         seen.add(l.id);
-        const values = toValues(source.id, l);
         const stored = existing.get(l.id);
 
         if (stored) {

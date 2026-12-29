@@ -56,6 +56,6 @@ describe('GET /api/apply/overview', () => {
     const app = await buildApp({ db: testDb(), cfg: testConfig() });
     const res = await app.inject({ method: 'GET', url: '/api/apply/overview', headers: { host: '127.0.0.1:4317', [TOKEN_HEADER]: TEST_TOKEN } });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ active: null, recent: [], openQuestions: [], suggestions: false });
+    expect(res.json()).toEqual({ active: null, activeAll: [], recent: [], openQuestions: [], suggestions: true }); // AI answers on by default
   });
 });

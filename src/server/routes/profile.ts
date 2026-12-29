@@ -16,6 +16,7 @@ import {
   saveResume,
   updateResume,
 } from '../../profile/resumes';
+import { deleteTranscript, getTranscript, listTranscripts, saveTranscript, setDefaultTranscript } from '../../profile/transcripts';
 
 const Id = z.object({ id: z.coerce.number().int().positive() });
 
@@ -64,6 +65,36 @@ export const profileRoutes =
 
     app.get('/resumes/:id/file', async (req, reply) => {
       const row = getResume(db, Id.parse(req.params).id);
+      return reply.type('application/pdf').header('Content-Disposition', 'inline').send(createReadStream(row.filePath));
+    });
+
+    // ---- transcripts (Profile › Education): stored like resumes, never sent to a model ----
+    app.get('/transcripts', async () => listTranscripts(db));
+
+    // `?replace=<id>`: the new file replaces that transcript (and keeps its default flag).
+    app.post('/transcripts', async (req) => {
+      const { replace } = z.object({ replace: z.coerce.number().int().positive().optional() }).parse(req.query ?? {});
+      const file = await req.file();
+      if (!file) throw new UserError('No file uploaded.');
+      const bytes = await file.toBuffer();
+      if (file.file.truncated) throw new UserError('Transcript must be 10 MB or smaller.');
+      return saveTranscript(db, cfg, { filename: file.filename, bytes }, { replace });
+    });
+
+    app.patch('/transcripts/:id', async (req) => {
+      const { isDefault } = z.object({ isDefault: z.literal(true) }).parse(req.body);
+      void isDefault;
+      setDefaultTranscript(db, Id.parse(req.params).id);
+      return { ok: true };
+    });
+
+    app.delete('/transcripts/:id', async (req) => {
+      deleteTranscript(db, Id.parse(req.params).id);
+      return { ok: true };
+    });
+
+    app.get('/transcripts/:id/file', async (req, reply) => {
+      const row = getTranscript(db, Id.parse(req.params).id);
       return reply.type('application/pdf').header('Content-Disposition', 'inline').send(createReadStream(row.filePath));
     });
 

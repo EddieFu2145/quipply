@@ -33,6 +33,19 @@ export const resumes = sqliteTable('resumes', {
   extractedText: text('extracted_text').notNull().default(''),
 });
 
+/**
+ * School transcripts (Profile › Education): PDFs stored like resumes under the data dir, uploaded to a form's
+ * "transcript" file field. Never read by a model; the GPA may be read from the text layer by code.
+ */
+export const transcripts = sqliteTable('transcripts', {
+  ...base,
+  filePath: text('file_path').notNull(),
+  originalName: text('original_name').notNull(),
+  isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+  /** A GPA found in the text layer by code ("3.85"), or empty. */
+  gpa: text('gpa').notNull().default(''),
+});
+
 export const resumeImports = sqliteTable('resume_imports', {
   ...base,
   resumeId: integer('resume_id')
@@ -217,6 +230,8 @@ export const applyRuns = sqliteTable(
     error: text('error'),
     startedAt: integer('started_at').notNull(),
     finishedAt: integer('finished_at'),
+    /** "Dismiss from list" (Applying › Applied): hidden from the view, never deleted, so it still blocks a second application. */
+    hiddenAt: integer('hidden_at'),
   },
   (t) => [uniqueIndex('apply_runs_one_active_per_job').on(t.jobId, t.active), index('apply_runs_job').on(t.jobId)],
 );

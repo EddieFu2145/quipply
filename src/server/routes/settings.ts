@@ -1,9 +1,11 @@
+import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import { sql } from 'drizzle-orm';
 import type { AppContext } from '../app';
 import { EditableSettings, migrateSettings, missingKeys, saveSettings, settingsConflict } from '../../config';
 import { UserError } from '../../profile/resumes';
-import { browserDisabled } from '../../browser/kill-switch';
+import { BrowserDisabledError, browserDisabled } from '../../browser/kill-switch';
+import { closeUserBrowser, isUserBrowserOpen, openUserBrowser } from '../../browser/session';
 import { llmCalls } from '../../db/schema';
 import { emailConfigured, maskAddress, senderDomainsOf, testEmailConnection } from '../../email';
 import { isTheme } from '../../shared/theme';
@@ -51,6 +53,8 @@ export const settingsRoutes =
         dataDir: cfg.dataDir,
         // QUIPPLY_NO_BROWSER=1: this server never opens a browser (scratch and QA servers; the UI check requires it).
         noBrowser: browserDisabled(),
+        browserOpen: isUserBrowserOpen(cfg.dataDir),
+        browserProfileDir: path.join(cfg.dataDir, 'browser-profile'),
         apiKeySet: missingKeys(cfg).length === 0,
         keys: { anthropic: Boolean(cfg.anthropicApiKey), gemini: Boolean(cfg.geminiApiKey), tamu: Boolean(cfg.tamuChatApiKey) },
         missingKeys: missingKeys(cfg),
@@ -68,6 +72,22 @@ export const settingsRoutes =
       const source = ctx.mailSource();
       if (!source) return { ok: false, error: 'Not connected: add GMAIL_ADDRESS and GMAIL_APP_PASSWORD to .env, then restart the app.' };
       return testEmailConnection(source, senderDomainsOf(cfg));
+    });
+
+    // Settings › Browser profile: open or close a plain Chrome window on data/browser-profile so the user can sign in.
+    app.post('/settings/browser/open', async () => {
+      try {
+        const res = await openUserBrowser(cfg.dataDir);
+        return { ...res, browserOpen: isUserBrowserOpen(cfg.dataDir) };
+      } catch (e) {
+        if (e instanceof BrowserDisabledError) throw new UserError(e.message, 409);
+        throw e;
+      }
+    });
+
+    app.post('/settings/browser/close', async () => {
+      const closed = closeUserBrowser(cfg.dataDir);
+      return { closed, browserOpen: isUserBrowserOpen(cfg.dataDir) };
     });
 
     /** The editable settings as they are now (what PUT keeps when the body leaves a key out, and PATCH merges into). */

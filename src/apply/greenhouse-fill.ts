@@ -7,6 +7,7 @@ import { pressEscape, typeText } from '../browser/keys';
 import { guardWrites } from '../browser/write-guard';
 import { fieldKind, type Human } from '../browser/human';
 import { parseGreenhouseUrl } from '../jobs/describe/fetchers';
+import { pickByMeaning, type OptionKind } from './options';
 
 /**
  * Fill a Greenhouse hosted application form from a plan, in a page you never see. Never submits:
@@ -24,12 +25,22 @@ import { parseGreenhouseUrl } from '../jobs/describe/fetchers';
  * - reCAPTCHA Enterprise (invisible) is loaded on every form; it only scores the final submit.
  */
 
+/** A file field that wants your transcript ("Unofficial transcript", "Academic transcript (PDF)"). */
+export const isTranscriptLabel = (label: string) => /\btranscripts?\b/i.test(label);
+
 export type FillOptions = {
   resumePath: string | null;
   /** The name the company sees: the file name you uploaded, not the app's stored copy. */
   resumeName?: string;
+  /** Your transcript (Profile › Education), for a file field whose label mentions a transcript. */
+  transcriptPath?: string | null;
+  transcriptName?: string;
   /** Your country, for the phone's country picker (a page-only field the API doesn't list). */
   country: string;
+  /** Applicant city/state for disambiguating multi-campus school dropdowns when the API didn't list options. */
+  schoolHints?: { city?: string; state?: string };
+  /** Profile › Education, for Greenhouse's built-in Education section (not in the Job Board API; page only). */
+  education?: EducationEntry | null;
   log: (message: string) => void;
   /** Checked between fields; true stops filling early. */
   cancelled: () => boolean;
@@ -109,11 +120,18 @@ export const US_STATES: Record<string, string> = {
 };
 
 /** Which option text counts as the answer. Location suggestions are "City, State, Country", so "Austin, TX" matches "Austin, Texas, …". */
-function optionMatches(optionText: string, wanted: string, kind: 'exact' | 'location' | 'country'): boolean {
+export function optionMatches(optionText: string, wanted: string, kind: 'exact' | 'location' | 'country'): boolean {
   const o = norm(optionText);
   const w = norm(wanted);
   if (kind === 'exact') return o === w;
-  if (kind === 'country') return o === w || (w === 'usa' || w === 'us' || w === 'united states of america' ? o.startsWith('united states') : o.startsWith(w));
+  if (kind === 'country') {
+    // Greenhouse shows "United States +1" (verified in run #33); other forms "United States (+1)". Strip either.
+    const cleanOpt = o.replace(/\s*\(?\+\d[\d\s-]*\)?\s*$/, '').trim();
+    if (w === 'usa' || w === 'us' || w === 'u.s.' || w === 'united states' || w === 'united states of america') {
+      return /^(?:united states(?: of america)?|usa|us|u\.s\.?)$/.test(cleanOpt);
+    }
+    return cleanOpt === w;
+  }
   const [city, state] = wanted.split(',').map((p) => p.trim());
   if (!city) return false;
   const stateName = state ? (US_STATES[state.toUpperCase()] ?? state) : '';
@@ -122,14 +140,21 @@ function optionMatches(optionText: string, wanted: string, kind: 'exact' | 'loca
 
 /** What a react-select shows as chosen; null when its box can't be found (nothing to read back). */
 async function comboShown(input: Locator): Promise<string[] | null> {
-  return input.evaluate((el) => {
-    const box = el.closest('.select__container') ?? el.closest('.select-shell') ?? el.parentElement?.parentElement?.parentElement;
-    if (!box) return null;
-    const multi = [...box.querySelectorAll('.select__multi-value__label')].map((e) => (e.textContent ?? '').trim());
-    if (multi.length) return multi;
-    const single = box.querySelector('.select__single-value');
-    return single ? [(single.textContent ?? '').trim()] : [];
-  });
+  return input
+    .evaluate(
+      (el) => {
+        const box = el.closest('.select__container') ?? el.closest('.select-shell') ?? el.parentElement?.parentElement?.parentElement;
+        if (!box) return null;
+        const multi = [...box.querySelectorAll('.select__multi-value__label')].map((e) => (e.textContent ?? '').trim());
+        if (multi.length) return multi;
+        const single = box.querySelector('.select__single-value');
+        return single ? [(single.textContent ?? '').trim()] : [];
+      },
+      undefined,
+      // A dropdown the page removed (it hides some after another answer) would otherwise wait 30 s.
+      { timeout: 4000 },
+    )
+    .catch(() => null);
 }
 /** What a react-select shows as chosen, ignoring a placeholder ("Select…"). */
 async function comboReadBack(input: Locator): Promise<string[]> {
@@ -137,7 +162,15 @@ async function comboReadBack(input: Locator): Promise<string[]> {
 }
 
 /** Choose one option in a react-select: type to filter, then click the matching option in its own listbox. */
-async function chooseOption(page: Page, input: Locator, wanted: string, kind: 'exact' | 'location' | 'country', timeoutMs: number, human: Human | null = null): Promise<string | null> {
+async function chooseOption(
+  page: Page,
+  input: Locator,
+  wanted: string,
+  kind: 'exact' | 'location' | 'country',
+  timeoutMs: number,
+  human: Human | null = null,
+  meaning?: { kind?: OptionKind; schoolHints?: { city?: string; state?: string } },
+): Promise<string | null> {
   // Type enough to filter long lists (1,790 colleges) without depending on exact punctuation.
   const search = kind === 'location' ? wanted.split(',')[0]! : wanted.replace(/[^\p{L}\p{N} ]+.*$/u, '').slice(0, 30) || wanted.slice(0, 30);
   if (human) {
@@ -153,7 +186,11 @@ async function chooseOption(page: Page, input: Locator, wanted: string, kind: 'e
     if (listboxId) {
       const options = page.locator(`[id="${listboxId}"] [role="option"]`);
       const texts = await options.allTextContents();
-      const i = texts.findIndex((t) => optionMatches(t, wanted, kind));
+      let i = texts.findIndex((t) => optionMatches(t, wanted, kind));
+      if (i < 0 && meaning?.kind) {
+        const picked = pickByMeaning(meaning.kind, wanted, texts.map((t) => ({ label: t, value: t })), { states: US_STATES, schoolHints: meaning.schoolHints });
+        if (picked) i = texts.indexOf(picked.label);
+      }
       if (i >= 0) {
         if (human) await human.wait(Math.min(2500, Math.max(400, 150 * texts.length)));
         await safeClick(options.nth(i), 5000, { human });
@@ -172,40 +209,52 @@ type FillAttempt = { readBack: string | null; ok: boolean; note?: string; unread
 async function fillOnce(page: Page, f: PlannedField, opts: FillOptions): Promise<FillAttempt> {
   const el = byId(page, pageIdFor(f.key));
   if ((await el.count()) === 0) return { readBack: null, ok: false, note: 'not on the page' };
-  const info = await el.first().evaluate((e) => ({ tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') ?? '').toLowerCase(), role: e.getAttribute('role') ?? '' }));
-  const optionTimeout = opts.optionTimeoutMs ?? (f.key === 'location' ? 8000 : 4000);
+  // Short timeout: a field the page removes after another answer (race after "Hispanic/Latino") otherwise waits 30 s.
+  const info = await el
+    .first()
+    .evaluate((e) => ({ tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') ?? '').toLowerCase(), role: e.getAttribute('role') ?? '' }), undefined, { timeout: 4000 })
+    .catch(() => null);
+  if (!info) return { readBack: null, ok: false, note: 'not on the page' };
+  // The location and school lists load from a search as you type, so they get longer.
+  const optionTimeout = opts.optionTimeoutMs ?? (f.key === 'location' || f.key === 'school--0' ? 8000 : 4000);
 
   if (info.role === 'combobox') {
     const wanted = asList(f.value);
     const kind = f.section === 'location' ? 'location' : 'exact';
+    const meaningKind: OptionKind | undefined = f.canonicalId === 'school' || f.canonicalId === 'degree' || f.canonicalId === 'major' ? f.canonicalId : undefined;
+    const matchesChoice = (shownVal: string, w: string) =>
+      optionMatches(shownVal, w, kind) || (meaningKind ? pickByMeaning(meaningKind, w, [{ label: shownVal, value: shownVal }], { states: US_STATES, schoolHints: opts.schoolHints }) !== null : false);
     // Clear earlier choices on a retry for single selects by choosing again; multi values accumulate, so skip ones already there.
     for (const w of wanted) {
       const current = await comboReadBack(el);
-      if (current.some((c) => optionMatches(c, w, kind))) continue;
-      const picked = await chooseOption(page, el, w, kind, optionTimeout, opts.human ?? null);
+      if (current.some((c) => matchesChoice(c, w))) continue;
+      const picked = await chooseOption(page, el, w, kind, optionTimeout, opts.human ?? null, { kind: meaningKind, schoolHints: opts.schoolHints });
       if (!picked) return { readBack: (await comboReadBack(el)).join(', ') || null, ok: false, note: `no option "${w}" appeared` };
     }
     const shownNow = await comboShown(el);
     if (shownNow === null) return { readBack: null, ok: false, unread: true };
     const back = shownNow.filter((v) => !isPlaceholder(v));
-    const ok = wanted.length > 0 && wanted.every((w) => back.some((b) => optionMatches(b, w, kind)));
+    const ok = wanted.length > 0 && wanted.every((w) => back.some((b) => matchesChoice(b, w)));
     return { readBack: back.join(', ') || null, ok, ...(ok || back.length ? {} : { note: 'the dropdown still shows its placeholder' }) };
   }
 
   if (info.type === 'file') {
-    if (!opts.resumePath) return { readBack: null, ok: false, note: 'no resume file' };
+    // A transcript field gets your transcript; every other file field your resume.
+    const transcript = isTranscriptLabel(f.label);
+    const filePath = transcript ? (opts.transcriptPath ?? null) : opts.resumePath;
+    if (!filePath) return { readBack: null, ok: false, note: transcript ? 'no transcript file' : 'no resume file' };
     await opts.uploadsReady?.();
     // The input is replaced after upload, so mark its field wrapper first to find the filename afterwards.
     const marker = `quipply-${f.key}`;
     await el.evaluate((e, m) => e.closest('.file-upload')?.setAttribute('data-quipply', m), marker);
-    const fileName = opts.resumeName?.trim() || path.basename(opts.resumePath);
+    const fileName = (transcript ? opts.transcriptName : opts.resumeName)?.trim() || path.basename(filePath);
     if (opts.human) {
       // Point at the upload control and pause as if the file dialog were open; the file itself is set directly
       // (no trusted way exists: a residual signal, research §4.10).
       await opts.human.hover(page.locator(`[data-quipply="${marker}"]`).first());
       await opts.human.wait(opts.human.rng.uniform(1500, 4000));
     }
-    await el.setInputFiles({ name: fileName, mimeType: mimeFor(fileName), buffer: readFileSync(opts.resumePath) });
+    await el.setInputFiles({ name: fileName, mimeType: mimeFor(fileName), buffer: readFileSync(filePath) });
     const name = page.locator(`[data-quipply="${marker}"] .file-upload__filename`);
     await name.first().waitFor({ timeout: 10_000 }).catch(() => undefined);
     const back = (await name.first().textContent().catch(() => null))?.trim() ?? null;
@@ -222,15 +271,20 @@ async function fillOnce(page: Page, f: PlannedField, opts: FillOptions): Promise
   if (info.tag === 'input' || info.tag === 'textarea') {
     const value = shown(f.value);
     const single = info.tag === 'input' ? value.replace(/[\r\n]+/g, ' ') : value;
+    const digits = (s: string) => s.replace(/\D/g, '');
+    const telOk = (backVal: string) => {
+      const b = digits(backVal);
+      const w = digits(single);
+      return Boolean(b && w && (b.endsWith(w) || (b.length >= 7 && w.endsWith(b))));
+    };
     if (opts.human) {
-      const digits = (s: string) => s.replace(/\D/g, '');
       await opts.human.typeInto(el, single, fieldKind(f.label, info.tag === 'textarea' ? 'textarea' : info.type, single), {
-        verify: info.type === 'tel' ? (v) => digits(v).endsWith(digits(single)) : undefined,
+        verify: info.type === 'tel' ? telOk : undefined,
       });
     } else await el.fill(single);
     const back = await el.inputValue();
-    // Phone inputs reformat numbers; compare digits.
-    const ok = info.type === 'tel' ? back.replace(/\D/g, '').endsWith(single.replace(/\D/g, '')) : back.trim() === single.trim();
+    // Phone inputs may reformat or strip a leading country code after picking the country.
+    const ok = info.type === 'tel' ? telOk(back) : back.trim() === single.trim();
     return { readBack: back, ok };
   }
 
@@ -251,8 +305,74 @@ export async function detectCaptcha(page: Page): Promise<string | null> {
   });
 }
 
+// ---------- Greenhouse's built-in Education section ----------
+
+/**
+ * Your degree for Greenhouse's Education section. The Job Board API only flags the section
+ * (`"education": "education_required"`, verified live 2026-12-02 on zyngaearlycareers/6210506004); its fields are on the
+ * page: comboboxes `school--0`, `degree--0`, `discipline--0`, `start-month--0`, `end-month--0`, and number inputs
+ * `start-year--0`, `end-year--0`.
+ */
+export type EducationEntry = { school: string; degreeType: string; major: string; start: string; graduation: string };
+
+/** The degree you're working on or finished: the first entry that isn't high school. */
+export function educationFor(list: { school: string; degreeType: string; majors: string[]; start: string; graduation: string }[]): EducationEntry | null {
+  const e = list.find((x) => x.school && x.degreeType !== 'other') ?? list.find((x) => x.school);
+  return e ? { school: e.school, degreeType: e.degreeType, major: e.majors[0] ?? '', start: e.start, graduation: e.graduation } : null;
+}
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/** Typed to filter the Degree list ("Bachelor"), and read by degree meaning ("bs" gives the science track). */
+const DEGREE_WORDS: Record<string, string> = { BS: "Bachelor's (BS)", BA: "Bachelor's (BA)", MS: "Master's (MS)", PhD: 'Doctorate (PhD)' };
+const monthOf = (ym: string) => {
+  const m = Number(ym.split('-')[1]);
+  return m >= 1 && m <= 12 ? MONTHS[m - 1]! : null;
+};
+const yearOf = (ym: string) => (/^\d{4}/.test(ym) ? ym.slice(0, 4) : null);
+
+/** Planned fields for the Education section when the page has one, answered from your profile. */
+export async function educationFields(page: Page, edu: EducationEntry | null): Promise<PlannedField[]> {
+  if ((await byId(page, 'school--0').count()) === 0) return [];
+  const rows: { key: string; label: string; type: 'select' | 'text'; value: string | null; canonicalId?: string }[] = [
+    { key: 'school--0', label: 'School', type: 'select', value: edu?.school || null, canonicalId: 'school' },
+    { key: 'degree--0', label: 'Degree', type: 'select', value: edu ? (DEGREE_WORDS[edu.degreeType] ?? null) : null, canonicalId: 'degree' },
+    { key: 'discipline--0', label: 'Discipline', type: 'select', value: edu?.major || null, canonicalId: 'major' },
+    { key: 'start-month--0', label: 'Start date month', type: 'select', value: edu ? monthOf(edu.start) : null },
+    { key: 'start-year--0', label: 'Start date year', type: 'text', value: edu ? yearOf(edu.start) : null },
+    { key: 'end-month--0', label: 'End date month', type: 'select', value: edu ? monthOf(edu.graduation) : null },
+    { key: 'end-year--0', label: 'End date year', type: 'text', value: edu ? yearOf(edu.graduation) : null },
+  ];
+  const out: PlannedField[] = [];
+  for (const r of rows) {
+    const el = byId(page, r.key);
+    if ((await el.count()) === 0) continue;
+    const required = (await el.first().getAttribute('aria-required').catch(() => null)) === 'true';
+    out.push({
+      key: r.key,
+      label: `Education: ${r.label}`,
+      type: r.type,
+      required,
+      options: [],
+      section: 'main',
+      questionId: 0,
+      value: r.value,
+      source: r.value ? 'profile' : 'none',
+      status: r.value ? 'answered' : required ? 'needs_input' : 'blank',
+      note: r.value ? 'from Profile › Education' : 'not in Profile › Education',
+      sensitive: false,
+      attestation: false,
+      ...(r.canonicalId ? { canonicalId: r.canonicalId } : {}),
+    });
+  }
+  return out;
+}
+
 /** Fill every answered field, read each back, retry once, and report all fields. Assumes the form is loaded. */
-export async function fillGreenhouseForm(page: Page, plan: PlannedField[], opts: FillOptions): Promise<Omit<FillOutcome, 'blockedPosts'>> {
+export async function fillGreenhouseForm(page: Page, planIn: PlannedField[], opts: FillOptions): Promise<Omit<FillOutcome, 'blockedPosts'>> {
+  // The Education section isn't in the API's questions, so it's added here from the page (only on a full fill).
+  const edu = opts.education !== undefined ? await educationFields(page, opts.education).catch(() => []) : [];
+  const plan = [...planIn, ...edu.filter((f) => !planIn.some((p) => p.key === f.key))];
+  if (edu.length) opts.log(`found an Education section (${edu.length} fields); filling it from Profile › Education`);
   const results: FieldResult[] = [];
   const base = (f: PlannedField) => ({ key: f.key, label: f.label, required: f.required, value: f.value, source: f.source, planned: f.status, sensitive: f.sensitive, attestation: f.attestation, ...(f.aiChosen ? { aiChosen: true } : {}) });
 
@@ -299,8 +419,18 @@ export async function fillGreenhouseForm(page: Page, plan: PlannedField[], opts:
     if (already.length) results.push({ ...row, status: 'skipped', readBack: already.join(', '), note: 'already set by the page' });
     else if (!opts.country) results.push({ ...row, planned: 'needs_input', status: 'skipped', readBack: null, note: 'set Contact › country in your profile' });
     else {
-      const picked = await chooseOption(page, country, opts.country, 'country', 4000, opts.human ?? null).catch(() => null);
-      results.push({ ...row, status: picked ? 'filled' : 'failed', readBack: picked, note: picked ? 'read back' : `no country option "${opts.country}"` });
+      let picked: string | null = null;
+      let errNote: string | null = null;
+      for (let tryN = 0; tryN < 2 && !picked; tryN++) {
+        if (tryN > 0) opts.log('retrying Phone country');
+        try {
+          picked = await chooseOption(page, country, opts.country, 'country', 4000, opts.human ?? null);
+          errNote = null;
+        } catch (err) {
+          errNote = err instanceof Error ? err.message.split('\n')[0]! : String(err);
+        }
+      }
+      results.push({ ...row, status: picked ? 'filled' : 'failed', readBack: picked, note: picked ? 'read back' : (errNote ?? `no country option "${opts.country}"`) });
     }
     opts.progress(results);
   }

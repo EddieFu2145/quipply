@@ -6,6 +6,7 @@ import { AnswerInput } from '../../shared/apply';
 import {
   contextItemsForJob,
   contextItemsInPlay,
+  currentPlan,
   deleteBankEntry,
   dismissQuestion,
   getApplication,
@@ -21,8 +22,10 @@ import {
   clearFinishedRuns,
   emailFoundFor,
   endTakeover,
+  hideRun,
   executeRun,
   executeTakeover,
+  showTakeover,
   latestRun,
   recentRuns,
   recoverInterruptedRuns,
@@ -34,7 +37,7 @@ import {
   submitRun,
   type RunDeps,
 } from '../../apply/runs';
-import { ACTIVE_RUN_STATES, type ApplyOverview } from '../../shared/apply';
+import { ACTIVE_RUN_STATES, type ApplyOverview, type FinishResult } from '../../shared/apply';
 import { UserError } from '../../profile/resumes';
 
 const Id = z.object({ id: z.coerce.number().int().positive() });
@@ -61,10 +64,12 @@ export const applyRoutes =
 
     app.get('/apply/questions/open', async () => openQuestions(db));
 
-    // The Applying page: the run in progress (there's at most one), recent runs, and questions waiting for you.
+    // The Applying page: runs in progress (one filling, plus any forms open in their windows), recent runs, and
+    // questions waiting for you.
     app.get('/apply/overview', async (): Promise<ApplyOverview> => {
       const recent = recentRuns(db, 100);
-      return { active: recent.find((r) => ACTIVE_RUN_STATES.includes(r.state)) ?? null, recent, openQuestions: openQuestions(db), suggestions: ctx.cfg.contextualAnswers };
+      const activeAll = recent.filter((r) => ACTIVE_RUN_STATES.includes(r.state));
+      return { active: activeAll[0] ?? null, activeAll, recent, openQuestions: openQuestions(db), suggestions: ctx.cfg.contextualAnswers };
     });
 
     // Your answer goes to the profile: the field the catalog maps it to, else Profile › Application answers.
@@ -122,6 +127,12 @@ export const applyRoutes =
       ctx.queue.kick(); // a slot under the waiting-for-you cap may be free now
       return { ok: true };
     });
+    // "Dismiss from list": hide a finished run (sent ones too) without deleting it; `hidden: false` shows it again.
+    app.post('/jobs/:id/application/runs/:runId/hide', async (req) => {
+      const { id, runId } = z.object({ id: z.coerce.number().int().positive(), runId: z.coerce.number().int().positive() }).parse(req.params);
+      const { hidden } = z.object({ hidden: z.boolean().optional() }).parse(req.body ?? {});
+      return { run: hideRun(db, id, runId, hidden ?? true) };
+    });
     app.post('/apply/runs/clear-finished', async () => {
       const removed = await clearFinishedRuns(db);
       ctx.queue.kick();
@@ -138,6 +149,43 @@ export const applyRoutes =
     });
 
     app.post('/jobs/:id/application/takeover/end', async (req) => ({ run: await endTakeover(db, Id.parse(req.params).id) }));
+
+    // "Show window": bring a form that's open for you back in front (it may be behind your browser).
+    app.post('/jobs/:id/application/takeover/show', async (req) => {
+      await showTakeover(db, Id.parse(req.params).id);
+      return { ok: true };
+    });
+
+    // "Finish & submit": the one action on a run that isn't sent. Your click starts everything here.
+    // 1. In dashboard or auto mode, a filled form waiting in its window goes to the confirm step (you approve, the app
+    //    presses Submit once). 2. Otherwise: read the form if it never was, ask the AI answers step about questions
+    //    still waiting (one model call, when on), and open a visible window: the parked form if it matches the current
+    //    plan, else a fresh fill from the current plan (a stale plan is simply recomputed). You submit in the window.
+    app.post('/jobs/:id/application/finish', async (req): Promise<FinishResult> => {
+      const { id } = Id.parse(req.params);
+      const latest = latestRun(db, id);
+      if (latest?.submitReady && ctx.cfg.submitMode !== 'manual') return { action: 'confirm', run: latest, started: false, ai: null };
+      if (!currentPlan(db, id)) {
+        const v = await prepareApplication(db, id, { fetchImpl: ctx.fetchImpl });
+        if (v.state !== 'planned') throw new UserError(v.state === 'error' ? v.error : 'Prepare the application first.', 409);
+      }
+      let ai: FinishResult['ai'] = null;
+      let aiNote: string | undefined;
+      if (ctx.cfg.contextualAnswers) {
+        const items = contextItemsForJob(db, id, { openOnly: true });
+        if (items.length) {
+          try {
+            ai = await suggestContextAnswers(db, { client: ctx.llm(), model: ctx.cfg.applyModel }, getProfile(db).data, items);
+          } catch (err) {
+            aiNote = `AI answers skipped: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`;
+            app.log.warn({ err }, 'AI answers failed before a takeover');
+          }
+        }
+      }
+      const { run, started } = startTakeover(db, id);
+      if (started) void executeTakeover(db, run.id, deps).catch((err) => app.log.error(err));
+      return { action: 'takeover', run, started, ai, ...(aiNote ? { aiNote } : {}) };
+    });
 
     // A code or verification link the app found in Gmail for the window you're finishing (manual mode). Local only.
     app.get('/jobs/:id/application/email-code', async (req) => {

@@ -71,6 +71,13 @@
       "when": 1796162505546,
       "tag": "0009_answer_catalog",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796176766438,
+      "tag": "0010_transcripts_and_run_hiding",
+      "breakpoints": true
     }
   ]
 }

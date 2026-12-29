@@ -551,6 +551,37 @@ const STEPS: Step[] = [
     },
   },
   {
+    name: 'applying-applied',
+    run: async ({ page }) => {
+      // Recent runs split: in-progress rows carry one primary Finish & submit (never clicked here); Applied is collapsed.
+      await go(page, '#/applying');
+      if (!(await page.getByRole('button', { name: 'Finish & submit' }).count())) throw new Error('no Finish & submit on in-progress runs');
+      if (await page.getByRole('button', { name: /^(Fill again|Fill in a window)$/ }).count()) throw new Error('the old Fill again / Fill in a window buttons are still on the rows');
+      await page.getByRole('button', { name: /^Applied \(\d+\)/ }).click();
+      await settle(page);
+      if (!(await page.getByRole('button', { name: 'Dismiss from list' }).count())) throw new Error('Applied did not expand');
+    },
+  },
+  {
+    name: 'applying-open-application',
+    run: async ({ page }) => {
+      // Open goes to the job's Application section, not the description.
+      await go(page, '#/applying');
+      await page.locator('[data-runs="in-progress"]').getByRole('button', { name: 'Open', exact: true }).first().click();
+      await page.locator('.job-detail [data-section="application"]').waitFor({ timeout: 5000 });
+      await page.waitForTimeout(700);
+      const offset = await page.evaluate(() => {
+        const sec = document.querySelector('.job-detail [data-section="application"]')!.getBoundingClientRect().top;
+        const el = document.querySelector<HTMLElement>('.job-detail .detail-content')!;
+        // Scrolled as far as it goes also counts (a short panel can't bring the section higher).
+        if (el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 2) return 0;
+        return sec - el.getBoundingClientRect().top;
+      });
+      if (offset > 120) throw new Error(`the Application section is ${Math.round(offset)}px below the top of the panel`);
+      await settle(page);
+    },
+  },
+  {
     name: 'panel-unverified',
     run: async ({ page }) => {
       await openJob(page, 'SharkNinja');
@@ -565,8 +596,14 @@ const STEPS: Step[] = [
       // Only a live window makes a run submit-ready, so the check shapes the API response; it never presses Submit application.
       await mockJson(page, '**/api/settings', (b) => ({ ...b, settings: { ...b.settings, submitMode: 'dashboard' } }));
       await mockJson(page, '**/api/jobs/*/application/run', (b) => (b.run ? { run: { ...b.run, windowOpen: true, submitReady: b.run.state === 'ready_for_review' } } : b));
+      // Finish & submit answers "confirm" for a submit-ready run; the check answers it here (never reaching the server).
+      await page.route('**/api/jobs/*/application/finish', async (route) => {
+        const res = await route.fetch({ url: route.request().url().replace(/\/finish$/, '/run'), method: 'GET', postData: undefined });
+        const { run } = (await res.json()) as { run: Record<string, unknown> };
+        await route.fulfill({ json: { action: 'confirm', run: { ...run, windowOpen: true, submitReady: true }, started: false, ai: null } });
+      });
       await openJob(page, 'Exowatt');
-      await page.getByRole('button', { name: 'Submit…' }).click();
+      await page.locator('.job-detail').getByRole('button', { name: 'Finish & submit' }).click();
       await page.getByRole('region', { name: 'Check before submitting' }).scrollIntoViewIfNeeded();
       await settle(page);
     },
